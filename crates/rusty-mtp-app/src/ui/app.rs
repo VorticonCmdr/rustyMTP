@@ -2,10 +2,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, AppContext, AsyncApp, Context, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement,
-    Styled, WeakEntity, Window, div, prelude::FluentBuilder, px, uniform_list,
+    AnyElement, AppContext, AsyncApp, ClipboardItem, Context, ExternalPaths, FocusHandle,
+    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, actions, div,
+    prelude::FluentBuilder, px, uniform_list,
 };
 use rusty_mtp::CancelToken;
 
@@ -23,11 +24,111 @@ use crate::transfer::{TransferDirection, TransferJob, TransferRequest, TransferS
 use crate::ui::drag::{DragItem, DragPayload};
 use crate::ui::icons::render_file_icon;
 use crate::ui::pane::{DeviceCrumb, FilePaneState, InlinePrompt, PaneSide};
+use crate::ui::sidebar::render_sidebar;
+use crate::ui::text_input::{TextInputState, TextKeyAction, render_text_input};
 use crate::ui::toolbar::{render_appearance_popover, render_toolbar};
 use crate::ui::transfer_drawer::render_transfer_drawer;
 use crate::worker::{DiscoveredDevice, MtpWorkerHandle, WorkerCommand, WorkerEvent};
 
-const GRID_COLUMNS: usize = 4;
+actions!(
+    rustymtp,
+    [
+        QuitApp,
+        HideApp,
+        HideOtherApps,
+        CloseWindowAction,
+        MinimizeWindowAction,
+        NewFolderAction,
+        RenameAction,
+        DeleteAction,
+        TransferSelectedAction,
+        SyncSelectedAction,
+        RefreshAction,
+        FilterAction,
+        SelectAllAction,
+        CopyAction,
+        CutAction,
+        PasteAction,
+        ToggleHiddenAction,
+        ToggleSidebarAction,
+        ToggleTransfersAction,
+        ToggleAppearanceAction,
+        ToggleThemeAction,
+        ZoomInAction,
+        ZoomOutAction,
+        ResetScaleAction,
+    ]
+);
+
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub pos: Point<Pixels>,
+    pub side: PaneSide,
+    pub target: Option<FileEntry>,
+}
+
+struct TextTooltip {
+    text: SharedString,
+    detail: Option<SharedString>,
+    theme: ThemeColors,
+}
+
+impl Render for TextTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2p5()
+            .py_1p5()
+            .max_w(px(460.0))
+            .rounded(px(6.0))
+            .bg(self.theme.bg_popover)
+            .border_1()
+            .border_color(self.theme.border_focus)
+            .shadow_md()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(self.theme.text_primary)
+                    .child(self.text.clone()),
+            )
+            .when_some(self.detail.as_ref(), |el, detail| {
+                el.child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(self.theme.text_muted)
+                        .child(detail.clone()),
+                )
+            })
+    }
+}
+
+fn compute_grid_columns(cfg: &AppConfig, viewport: gpui::Size<Pixels>) -> usize {
+    let mut avail = f32::from(viewport.width) - 24.0;
+    if cfg.show_sidebar {
+        avail -= 164.0;
+    }
+    if cfg.pane_layout == PaneLayout::Dual {
+        avail *= cfg.split_ratio.clamp(0.25, 0.75);
+    }
+    let tile_min_w = (cfg.grid_icon_size + 52.0).max(88.0);
+    ((avail / tile_min_w).floor() as usize).clamp(2, 10)
+}
+
+#[cfg(target_os = "macos")]
+fn trigger_batch_notification(summary: String) {
+    let escaped = summary.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!("display notification \"{escaped}\" with title \"rustyMTP\"");
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .status();
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+fn trigger_batch_notification(_summary: String) {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeCol {
@@ -65,21 +166,50 @@ pub struct RustyMtpApp {
     pub next_job_id: u64,
     pub transfers: Vec<TransferJob>,
     pub transfer_drawer_open: bool,
+    pub queue_paused: bool,
+    batch_had_active: bool,
+    batch_completed_count: usize,
+    batch_completed_bytes: u64,
 
     pub appearance_open: bool,
     pub column_menu_pos: Option<Point<Pixels>>,
+    pub context_menu: Option<ContextMenuState>,
     pub dragging_split: bool,
     pub dragging_col: Option<ColumnDrag>,
     pub status_message: Option<String>,
 }
 
+impl Drop for RustyMtpApp {
+    fn drop(&mut self) {
+        self.config.save();
+    }
+}
+
 impl RustyMtpApp {
-    pub fn new(start_mock: bool, cx: &mut Context<Self>) -> Self {
+    pub fn new(start_mock: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = AppConfig::load();
         let focus_handle = cx.focus_handle();
 
-        let local_pane = FilePaneState::new_local(default_start_dir());
-        let device_pane = FilePaneState::new_device();
+        cx.observe_window_appearance(window, |_, _, cx| {
+            cx.notify();
+        })
+        .detach();
+
+        let initial_local_dir = config
+            .last_local_path
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(default_start_dir);
+
+        let mut local_pane = FilePaneState::new_local(initial_local_dir);
+        local_pane.sort_key = config.local_sort_key;
+        local_pane.sort_order = config.local_sort_order;
+
+        let mut device_pane = FilePaneState::new_device();
+        device_pane.sort_key = config.device_sort_key;
+        device_pane.sort_order = config.device_sort_order;
+
         let worker = MtpWorkerHandle::spawn();
 
         if start_mock {
@@ -122,8 +252,13 @@ impl RustyMtpApp {
             next_job_id: 1,
             transfers: Vec::new(),
             transfer_drawer_open: false,
+            queue_paused: false,
+            batch_had_active: false,
+            batch_completed_count: 0,
+            batch_completed_bytes: 0,
             appearance_open: false,
             column_menu_pos: None,
+            context_menu: None,
             dragging_split: false,
             dragging_col: None,
             status_message: Some(if start_mock {
@@ -345,6 +480,9 @@ impl RustyMtpApp {
                     }
                     match &status {
                         TransferStatus::Completed { bytes } => {
+                            self.batch_completed_count += 1;
+                            self.batch_completed_bytes =
+                                self.batch_completed_bytes.saturating_add(*bytes);
                             self.status_message =
                                 Some(format!("Transfer complete ({})", format_size(*bytes)));
                         }
@@ -361,6 +499,23 @@ impl RustyMtpApp {
                     }
                 }
             }
+        }
+        let has_active = self.transfers.iter().any(|j| j.status.is_active());
+        if has_active {
+            self.batch_had_active = true;
+        } else if self.batch_had_active {
+            self.batch_had_active = false;
+            if self.batch_completed_count >= 3
+                || self.batch_completed_bytes >= 1024 * 1024
+            {
+                trigger_batch_notification(format!(
+                    "Finished {} transfer(s) ({})",
+                    self.batch_completed_count,
+                    format_size(self.batch_completed_bytes)
+                ));
+            }
+            self.batch_completed_count = 0;
+            self.batch_completed_bytes = 0;
         }
         cx.notify();
     }
@@ -458,7 +613,7 @@ impl RustyMtpApp {
         cx.notify();
     }
 
-    fn navigate_local(&mut self, target: PathBuf, push_back: bool, cx: &mut Context<Self>) {
+    pub fn navigate_local(&mut self, target: PathBuf, push_back: bool, cx: &mut Context<Self>) {
         if target == self.local_pane.local_path {
             return;
         }
@@ -467,11 +622,30 @@ impl RustyMtpApp {
             self.local_pane.local_back.push(current);
             self.local_pane.local_forward.clear();
         }
+        self.config.last_local_path = Some(target.to_string_lossy().into_owned());
         self.local_pane.local_path = target;
         self.local_pane.selected_ids.clear();
         self.local_pane.cursor_index = None;
         self.local_pane.anchor_index = None;
         self.load_local_dir(false);
+        self.save_config();
+        cx.notify();
+    }
+
+    pub fn navigate_device_shortcut(&mut self, segments: Vec<String>, cx: &mut Context<Self>) {
+        let Some(storage_id) = self.device_pane.active_storage_id else {
+            return;
+        };
+        self.active_pane = PaneSide::Device;
+        self.device_pane.loading = true;
+        self.device_pane.loading_progress = None;
+        self.device_pane.selected_ids.clear();
+        self.device_pane.cursor_index = None;
+        self.device_pane.anchor_index = None;
+        self.worker.send(WorkerCommand::NavigateDevicePath {
+            storage_id,
+            segments,
+        });
         cx.notify();
     }
 
@@ -609,15 +783,29 @@ impl RustyMtpApp {
     }
 
     fn set_sort(&mut self, side: PaneSide, key: SortKey, cx: &mut Context<Self>) {
-        let pane = self.pane_mut(side);
-        if pane.sort_key == key {
-            pane.sort_order = pane.sort_order.toggle();
-        } else {
-            pane.sort_key = key;
-            pane.sort_order = SortOrder::Asc;
+        let (next_key, next_order) = {
+            let pane = self.pane_mut(side);
+            if pane.sort_key == key {
+                pane.sort_order = pane.sort_order.toggle();
+            } else {
+                pane.sort_key = key;
+                pane.sort_order = SortOrder::Asc;
+            }
+            (pane.sort_key, pane.sort_order)
+        };
+        match side {
+            PaneSide::Local => {
+                self.config.local_sort_key = next_key;
+                self.config.local_sort_order = next_order;
+            }
+            PaneSide::Device => {
+                self.config.device_sort_key = next_key;
+                self.config.device_sort_order = next_order;
+            }
         }
         let cfg = self.config.clone();
         self.pane_mut(side).recompute_visible(&cfg);
+        self.save_config();
         cx.notify();
     }
 
@@ -651,6 +839,18 @@ impl RustyMtpApp {
         items: Vec<DragItem>,
         cx: &mut Context<Self>,
     ) {
+        self.enqueue_transfers_with_options(from_side, items, None, None, self.config.conflict_policy, cx);
+    }
+
+    fn enqueue_transfers_with_options(
+        &mut self,
+        from_side: PaneSide,
+        items: Vec<DragItem>,
+        target_local_override: Option<PathBuf>,
+        target_device_override: Option<Option<u32>>,
+        policy: ConflictPolicy,
+        cx: &mut Context<Self>,
+    ) {
         if items.is_empty() {
             return;
         }
@@ -660,10 +860,9 @@ impl RustyMtpApp {
             return;
         };
 
-        let policy = self.config.conflict_policy;
-        let device_parent = self.device_pane.current_device_parent();
+        let device_parent = target_device_override.unwrap_or_else(|| self.device_pane.current_device_parent());
         let device_dest_label = self.device_pane.path_string();
-        let local_dest_dir = self.local_pane.local_path.clone();
+        let local_dest_dir = target_local_override.unwrap_or_else(|| self.local_pane.local_path.clone());
         let local_dest_label = local_dest_dir.to_string_lossy().into_owned();
 
         let mut queued_count = 0usize;
@@ -744,6 +943,116 @@ impl RustyMtpApp {
             self.transfer_drawer_open = true;
             self.status_message = Some(format!("Queued {queued_count} transfer(s)"));
         }
+        cx.notify();
+    }
+
+    fn enqueue_external_uploads(
+        &mut self,
+        paths: &[PathBuf],
+        target_parent: Option<Option<u32>>,
+        cx: &mut Context<Self>,
+    ) {
+        let items: Vec<DragItem> = paths
+            .iter()
+            .filter_map(|p| {
+                let meta = std::fs::metadata(p).ok()?;
+                let name = p.file_name()?.to_string_lossy().into_owned();
+                Some(DragItem {
+                    id: p.to_string_lossy().into_owned(),
+                    handle: None,
+                    name,
+                    is_folder: meta.is_dir(),
+                    size: if meta.is_file() { meta.len() } else { 0 },
+                })
+            })
+            .collect();
+        self.enqueue_transfers_with_options(
+            PaneSide::Local,
+            items,
+            None,
+            target_parent,
+            self.config.conflict_policy,
+            cx,
+        );
+    }
+
+    pub fn sync_selected_or_current(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+        let mut items = self.selected_drag_items(side);
+        if items.is_empty() {
+            items = self
+                .pane(side)
+                .visible_entries
+                .iter()
+                .map(|e| DragItem {
+                    id: e.id.clone(),
+                    handle: e.handle,
+                    name: e.name.clone(),
+                    is_folder: e.is_folder,
+                    size: e.size,
+                })
+                .collect();
+        }
+        self.enqueue_transfers_with_options(
+            side,
+            items,
+            None,
+            None,
+            ConflictPolicy::SkipIfSameSize,
+            cx,
+        );
+    }
+
+    pub fn toggle_queue_paused(&mut self, cx: &mut Context<Self>) {
+        self.queue_paused = !self.queue_paused;
+        self.worker.set_queue_paused(self.queue_paused);
+        self.status_message = Some(if self.queue_paused {
+            "Transfer queue paused".into()
+        } else {
+            "Transfer queue resumed".into()
+        });
+        cx.notify();
+    }
+
+    pub fn retry_transfer(&mut self, job_id: u64, cx: &mut Context<Self>) {
+        let Some(idx) = self.transfers.iter().position(|j| j.id == job_id) else {
+            return;
+        };
+        let new_id = self.next_job_id;
+        let Some((req, cancel)) = self.transfers[idx].build_retry_request(new_id) else {
+            return;
+        };
+        self.next_job_id += 1;
+        self.transfers[idx].id = new_id;
+        self.transfers[idx].status = TransferStatus::Queued;
+        self.transfers[idx].cancel_token = cancel;
+        self.worker.send(WorkerCommand::Transfer(req));
+        self.status_message = Some("Retrying transfer...".into());
+        cx.notify();
+    }
+
+    pub fn retry_failed_transfers(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<u64> = self
+            .transfers
+            .iter()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    TransferStatus::Failed { .. } | TransferStatus::Cancelled
+                ) && j.retry_template.is_some()
+            })
+            .map(|j| j.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.retry_transfer(id, cx);
+        }
+    }
+
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.config.show_sidebar = !self.config.show_sidebar;
+        self.save_config();
         cx.notify();
     }
 
@@ -895,7 +1204,7 @@ impl RustyMtpApp {
         pane.filter_active = false;
         pane.path_edit_active = false;
         pane.inline_prompt = InlinePrompt::NewFolder {
-            input: String::new(),
+            input: TextInputState::default(),
         };
         cx.notify();
     }
@@ -915,7 +1224,7 @@ impl RustyMtpApp {
         pane.inline_prompt = InlinePrompt::Rename {
             target_id: entry.id,
             target_handle: entry.handle,
-            input: entry.name,
+            input: TextInputState::with_filename_stem_selected(entry.name),
         };
         cx.notify();
     }
@@ -943,7 +1252,7 @@ impl RustyMtpApp {
         match prompt {
             InlinePrompt::None => {}
             InlinePrompt::NewFolder { input } => {
-                let name = input.trim().to_owned();
+                let name = input.text.trim().to_owned();
                 if name.is_empty() {
                     return;
                 }
@@ -975,7 +1284,7 @@ impl RustyMtpApp {
                 target_handle,
                 input,
             } => {
-                let new_name = input.trim().to_owned();
+                let new_name = input.text.trim().to_owned();
                 if new_name.is_empty() {
                     return;
                 }
@@ -1052,23 +1361,48 @@ impl RustyMtpApp {
 
         // 1. Inline prompt / filter / path input text capture
         if self.pane(side).has_active_text_input() {
-            match key {
-                "escape" => {
+            let paste = if cmd && key == "v" {
+                cx.read_from_clipboard().and_then(|item| item.text())
+            } else {
+                None
+            };
+            let cfg = self.config.clone();
+            let action = {
+                let pane = self.pane_mut(side);
+                if pane.filter_active {
+                    let act = pane.filter_input.handle_key_down(event, paste.as_deref());
+                    if act == TextKeyAction::Edited {
+                        pane.recompute_visible(&cfg);
+                    }
+                    act
+                } else if pane.path_edit_active {
+                    pane.path_edit_input.handle_key_down(event, paste.as_deref())
+                } else {
+                    match &mut pane.inline_prompt {
+                        InlinePrompt::NewFolder { input } | InlinePrompt::Rename { input, .. } => {
+                            input.handle_key_down(event, paste.as_deref())
+                        }
+                        _ => TextKeyAction::Noop,
+                    }
+                }
+            };
+
+            match action {
+                TextKeyAction::Cancel => {
                     let cfg = self.config.clone();
                     let pane = self.pane_mut(side);
                     pane.filter_active = false;
                     pane.path_edit_active = false;
                     pane.inline_prompt = InlinePrompt::None;
-                    if !pane.filter_query.is_empty() {
-                        pane.filter_query.clear();
+                    if !pane.filter_input.text.is_empty() {
+                        pane.filter_input.clear();
                         pane.recompute_visible(&cfg);
                     }
                     cx.notify();
-                    return;
                 }
-                "enter" => {
+                TextKeyAction::Submit => {
                     if self.pane(side).path_edit_active {
-                        let raw = self.pane(side).path_edit_input.trim().to_owned();
+                        let raw = self.pane(side).path_edit_input.text.trim().to_owned();
                         self.pane_mut(side).path_edit_active = false;
                         if side == PaneSide::Local && !raw.is_empty() {
                             let target = PathBuf::from(&raw);
@@ -1087,50 +1421,13 @@ impl RustyMtpApp {
                     } else {
                         self.confirm_inline_prompt(side, cx);
                     }
-                    return;
                 }
-                "backspace" => {
-                    let cfg = self.config.clone();
-                    let pane = self.pane_mut(side);
-                    if pane.filter_active {
-                        pane.filter_query.pop();
-                        pane.recompute_visible(&cfg);
-                    } else if pane.path_edit_active {
-                        pane.path_edit_input.pop();
-                    } else {
-                        match &mut pane.inline_prompt {
-                            InlinePrompt::NewFolder { input } | InlinePrompt::Rename { input, .. } => {
-                                input.pop();
-                            }
-                            _ => {}
-                        }
-                    }
+                TextKeyAction::Copy(text) | TextKeyAction::Cut(text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
                     cx.notify();
-                    return;
                 }
-                _ => {
-                    if !cmd
-                        && let Some(ch) = event.keystroke.key_char.as_deref()
-                    {
-                        let cfg = self.config.clone();
-                        let pane = self.pane_mut(side);
-                        if pane.filter_active {
-                            pane.filter_query.push_str(ch);
-                            pane.recompute_visible(&cfg);
-                        } else if pane.path_edit_active {
-                            pane.path_edit_input.push_str(ch);
-                        } else {
-                            match &mut pane.inline_prompt {
-                                InlinePrompt::NewFolder { input }
-                                | InlinePrompt::Rename { input, .. } => {
-                                    input.push_str(ch);
-                                }
-                                _ => {}
-                            }
-                        }
-                        cx.notify();
-                        return;
-                    }
+                TextKeyAction::Edited | TextKeyAction::Noop => {
+                    cx.notify();
                 }
             }
             return;
@@ -1155,15 +1452,17 @@ impl RustyMtpApp {
         match key {
             "q" if cmd => cx.quit(),
             "escape" => {
-                if self.column_menu_pos.is_some() {
+                if self.context_menu.is_some() {
+                    self.context_menu = None;
+                } else if self.column_menu_pos.is_some() {
                     self.column_menu_pos = None;
                 } else if self.appearance_open {
                     self.appearance_open = false;
                 } else {
                     let cfg = self.config.clone();
                     let pane = self.pane_mut(side);
-                    if !pane.filter_query.is_empty() {
-                        pane.filter_query.clear();
+                    if !pane.filter_input.text.is_empty() {
+                        pane.filter_input.clear();
                         pane.recompute_visible(&cfg);
                     } else {
                         pane.clear_selection();
@@ -1196,46 +1495,140 @@ impl RustyMtpApp {
             "backspace" => self.go_up(side, cx),
             "[" if cmd => self.go_back(side, cx),
             "]" if cmd => self.go_forward(side, cx),
-            "a" if cmd => {
-                self.pane_mut(side).select_all();
-                cx.notify();
-            }
-            "f" if cmd => {
-                let pane = self.pane_mut(side);
-                pane.filter_active = true;
-                pane.path_edit_active = false;
-                cx.notify();
-            }
             "l" if cmd => {
                 if side == PaneSide::Local {
                     let current = self.local_pane.local_path.to_string_lossy().into_owned();
-                    self.local_pane.path_edit_input = current;
+                    self.local_pane.path_edit_input.set_text(current);
+                    self.local_pane.path_edit_input.select_all();
                     self.local_pane.path_edit_active = true;
                     self.local_pane.filter_active = false;
                     cx.notify();
                 }
             }
-            "n" if cmd => self.start_new_folder(side, cx),
-            "f2" => self.start_rename(side, cx),
-            "r" if cmd => self.refresh_pane(side, cx),
-            "." if cmd => self.toggle_show_hidden(cx),
-            "=" | "+" if cmd => {
-                self.config.zoom_in();
-                self.save_config();
-                cx.notify();
-            }
-            "-" if cmd => {
-                self.config.zoom_out();
-                self.save_config();
-                cx.notify();
-            }
-            "0" if cmd => {
-                self.config.reset_scale();
-                self.save_config();
-                cx.notify();
-            }
             _ => {}
         }
+    }
+
+    fn handle_select_all_action(&mut self, _: &SelectAllAction, _: &mut Window, cx: &mut Context<Self>) {
+        let side = self.active_pane;
+        if self.pane(side).has_active_text_input() {
+            let pane = self.pane_mut(side);
+            if pane.filter_active {
+                pane.filter_input.select_all();
+            } else if pane.path_edit_active {
+                pane.path_edit_input.select_all();
+            } else if let InlinePrompt::NewFolder { input } | InlinePrompt::Rename { input, .. } =
+                &mut pane.inline_prompt
+            {
+                input.select_all();
+            }
+        } else {
+            self.pane_mut(side).select_all();
+        }
+        cx.notify();
+    }
+
+    fn handle_copy_action(&mut self, _: &CopyAction, _: &mut Window, cx: &mut Context<Self>) {
+        let side = self.active_pane;
+        if self.pane(side).has_active_text_input() {
+            let pane = self.pane(side);
+            let selected = if pane.filter_active {
+                pane.filter_input.selected_text()
+            } else if pane.path_edit_active {
+                pane.path_edit_input.selected_text()
+            } else if let InlinePrompt::NewFolder { input } | InlinePrompt::Rename { input, .. } =
+                &pane.inline_prompt
+            {
+                input.selected_text()
+            } else {
+                None
+            };
+            if let Some(text) = selected {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            return;
+        }
+        let names: Vec<String> = self
+            .pane(side)
+            .selected_entries()
+            .into_iter()
+            .map(|e| e.name.clone())
+            .collect();
+        if !names.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(names.join("\n")));
+            self.status_message = Some(format!("Copied {} filename(s)", names.len()));
+            cx.notify();
+        }
+    }
+
+    fn handle_cut_action(&mut self, _: &CutAction, _: &mut Window, cx: &mut Context<Self>) {
+        let side = self.active_pane;
+        if self.pane(side).has_active_text_input() {
+            let cfg = self.config.clone();
+            let pane = self.pane_mut(side);
+            let cut = if pane.filter_active {
+                let c = pane.filter_input.cut_selection();
+                pane.recompute_visible(&cfg);
+                c
+            } else if pane.path_edit_active {
+                pane.path_edit_input.cut_selection()
+            } else if let InlinePrompt::NewFolder { input } | InlinePrompt::Rename { input, .. } =
+                &mut pane.inline_prompt
+            {
+                input.cut_selection()
+            } else {
+                None
+            };
+            if let Some(text) = cut {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_paste_action(&mut self, _: &PasteAction, _: &mut Window, cx: &mut Context<Self>) {
+        let side = self.active_pane;
+        if !self.pane(side).has_active_text_input() {
+            return;
+        }
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return;
+        };
+        let clean = text.replace(['\r', '\n'], "");
+        let cfg = self.config.clone();
+        let pane = self.pane_mut(side);
+        if pane.filter_active {
+            pane.filter_input.insert_str(&clean);
+            pane.recompute_visible(&cfg);
+        } else if pane.path_edit_active {
+            pane.path_edit_input.insert_str(&clean);
+        } else if let InlinePrompt::NewFolder { input } | InlinePrompt::Rename { input, .. } =
+            &mut pane.inline_prompt
+        {
+            input.insert_str(&clean);
+        }
+        cx.notify();
+    }
+
+    fn handle_delete_action(&mut self, _: &DeleteAction, _: &mut Window, cx: &mut Context<Self>) {
+        let side = self.active_pane;
+        if self.pane(side).has_active_text_input() {
+            let cfg = self.config.clone();
+            let pane = self.pane_mut(side);
+            if pane.filter_active {
+                pane.filter_input.backspace_to_start();
+                pane.recompute_visible(&cfg);
+            } else if pane.path_edit_active {
+                pane.path_edit_input.backspace_to_start();
+            } else if let InlinePrompt::NewFolder { input } | InlinePrompt::Rename { input, .. } =
+                &mut pane.inline_prompt
+            {
+                input.backspace_to_start();
+            }
+            cx.notify();
+            return;
+        }
+        self.start_delete(side, cx);
     }
 
     // --- Pane Rendering ---
@@ -1243,6 +1636,7 @@ impl RustyMtpApp {
     fn render_pane(
         &self,
         side: PaneSide,
+        grid_cols: usize,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1283,19 +1677,28 @@ impl RustyMtpApp {
                     this.enqueue_transfers(payload.source_side, payload.items.clone(), cx);
                 }
             }))
+            .when(side == PaneSide::Device, |el| {
+                el.drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    style.border_color(drop_accent).border_2()
+                })
+                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.enqueue_external_uploads(&paths.0, None, cx);
+                }))
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
                     this.active_pane = side;
                     this.appearance_open = false;
                     this.column_menu_pos = None;
+                    this.context_menu = None;
                     window.focus(&this.focus_handle, cx);
                     cx.notify();
                 }),
             )
             .child(self.render_pane_header(side, is_active, theme, cx))
             .when(side == PaneSide::Device, |el| {
-                el.child(self.render_device_connection_bar(theme, cx))
+                el.child(self.render_device_bar(theme, cx))
             })
             .when_some(
                 (side == PaneSide::Device && self.connection_busy)
@@ -1312,12 +1715,13 @@ impl RustyMtpApp {
                     .flatten(),
                 |el, banner| el.child(banner),
             )
-            .when_some(
-                (side == PaneSide::Device && self.connected_device_label.is_some())
-                    .then(|| self.render_storage_bar(theme, cx)),
-                |el, bar| el.child(bar),
+            .when(
+                side == PaneSide::Device
+                    && self.connected_device_label.is_some()
+                    && self.device_pane.storages.is_empty(),
+                |el| el.child(self.render_lock_screen_banner(theme, cx)),
             )
-            .when(pane.filter_active || !pane.filter_query.is_empty(), |el| {
+            .when(pane.filter_active || !pane.filter_input.text.is_empty(), |el| {
                 el.child(self.render_filter_bar(side, theme, cx))
             })
             .when(!matches!(pane.inline_prompt, InlinePrompt::None), |el| {
@@ -1341,7 +1745,7 @@ impl RustyMtpApp {
                     && (side == PaneSide::Local || self.connected_device_label.is_some()),
                 |el| el.child(self.render_list_header(side, theme, cx)),
             )
-            .child(self.render_pane_body(side, is_active, theme, cx))
+            .child(self.render_pane_body(side, is_active, grid_cols, theme, cx))
             .into_any_element()
     }
 
@@ -1377,9 +1781,9 @@ impl RustyMtpApp {
                 .border_1()
                 .border_color(theme.border_focus)
                 .text_size(px(11.5))
-                .text_color(theme.text_primary)
-                .overflow_hidden()
-                .child(format!("{}|", pane.path_edit_input))
+                .flex()
+                .items_center()
+                .child(render_text_input(&pane.path_edit_input, "/path/to/folder", theme))
                 .into_any_element()
         } else {
             self.render_breadcrumbs(side, theme, cx)
@@ -1551,8 +1955,10 @@ impl RustyMtpApp {
                                 if this.local_pane.path_edit_active {
                                     this.local_pane.path_edit_active = false;
                                 } else {
-                                    this.local_pane.path_edit_input =
+                                    let current =
                                         this.local_pane.local_path.to_string_lossy().into_owned();
+                                    this.local_pane.path_edit_input.set_text(current);
+                                    this.local_pane.path_edit_input.select_all();
                                     this.local_pane.path_edit_active = true;
                                     this.local_pane.filter_active = false;
                                 }
@@ -1564,7 +1970,183 @@ impl RustyMtpApp {
             .into_any_element()
     }
 
-    fn render_device_connection_bar(
+    fn render_device_bar(
+        &self,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.connected_device_label.is_none() {
+            return div()
+                .h(px(28.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_2()
+                .bg(theme.bg_pane_header)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            small_action_btn("scan-usb-btn".into(), "Scan USB", true, theme)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.connection_error = None;
+                                    this.connection_busy = false;
+                                    this.status_message = Some("Scanning USB bus...".into());
+                                    this.worker
+                                        .send(WorkerCommand::ScanDevices { auto_connect: true });
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            small_action_btn(
+                                "connect-mock-btn".into(),
+                                "Mock",
+                                !self.is_mock_mode,
+                                theme,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.worker.send(WorkerCommand::ConnectMock);
+                                cx.notify();
+                            })),
+                        )
+                        .children(self.discovered_devices.iter().map(|dev| {
+                            let idx = dev.index;
+                            let label = dev.label.clone();
+                            small_action_btn(
+                                SharedString::from(format!("usb-dev-{idx}")),
+                                format!("Connect: {label}"),
+                                true,
+                                theme,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.connection_error = None;
+                                this.connection_busy = false;
+                                this.worker.send(WorkerCommand::ConnectLive { device_index: idx });
+                                cx.notify();
+                            }))
+                        })),
+                )
+                .into_any_element();
+        }
+
+        let active_id = self.device_pane.active_storage_id;
+        let active_info = self.device_pane.active_storage();
+        let (cap_label, used_frac) = active_info
+            .map(|s| {
+                let used = s.max_capacity.saturating_sub(s.free_space_bytes);
+                let frac = if s.max_capacity > 0 {
+                    (used as f64 / s.max_capacity as f64).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                (
+                    format!(
+                        "{} free / {}",
+                        format_size(s.free_space_bytes),
+                        format_size(s.max_capacity)
+                    ),
+                    frac,
+                )
+            })
+            .unwrap_or_else(|| ("No storage".into(), 0.0));
+
+        div()
+            .h(px(28.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .bg(theme.bg_pane_header)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .children(self.device_pane.storages.iter().enumerate().map(|(idx, st)| {
+                        let sid = st.storage_id;
+                        let selected = active_id == Some(sid);
+                        div()
+                            .id(SharedString::from(format!("storage-{idx}")))
+                            .px_2()
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(if selected {
+                                theme.accent
+                            } else {
+                                theme.bg_badge
+                            })
+                            .text_color(if selected {
+                                theme.accent_text
+                            } else {
+                                theme.text_secondary
+                            })
+                            .text_size(px(11.0))
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .hover(|s| {
+                                s.bg(if selected {
+                                    theme.accent_hover
+                                } else {
+                                    theme.bg_row_hover
+                                })
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select_storage(sid, cx);
+                            }))
+                            .child(st.description.clone())
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .when(active_info.is_some(), |el| {
+                        el.child(
+                            div()
+                                .w(px(54.0))
+                                .h(px(5.0))
+                                .rounded(px(2.5))
+                                .bg(theme.bg_input)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(used_frac))
+                                        .bg(theme.accent),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_muted)
+                            .whitespace_nowrap()
+                            .child(cap_label),
+                    )
+                    .child(
+                        small_action_btn("disconnect-dev-btn".into(), "Disconnect", true, theme)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.worker.send(WorkerCommand::Disconnect);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_lock_screen_banner(
         &self,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
@@ -1574,60 +2156,37 @@ impl RustyMtpApp {
             .items_center()
             .justify_between()
             .gap_2()
-            .px_2()
-            .py(px(3.5))
+            .px_2p5()
+            .py_1p5()
             .bg(theme.bg_pane_header)
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(theme.warning)
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(11.0))
+                    .text_color(theme.warning)
                     .child(
-                        small_action_btn("scan-usb-btn".into(), "Scan USB", true, theme).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.connection_error = None;
-                                this.connection_busy = false;
-                                this.status_message = Some("Scanning USB bus...".into());
-                                this.worker
-                                    .send(WorkerCommand::ScanDevices { auto_connect: true });
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        small_action_btn("connect-mock-btn".into(), "Mock", !self.is_mock_mode, theme)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.worker.send(WorkerCommand::ConnectMock);
-                                cx.notify();
-                            })),
-                    )
-                    .when(self.connected_device_label.is_some(), |el| {
-                        el.child(
-                            small_action_btn("disconnect-dev-btn".into(), "Disconnect", true, theme)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.worker.send(WorkerCommand::Disconnect);
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .children(self.discovered_devices.iter().map(|dev| {
-                        let idx = dev.index;
-                        let label = dev.label.clone();
-                        small_action_btn(
-                            SharedString::from(format!("usb-dev-{idx}")),
-                            format!("Connect: {label}"),
-                            true,
-                            theme,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.connection_error = None;
-                            this.connection_busy = false;
-                            this.worker.send(WorkerCommand::ConnectLive { device_index: idx });
-                            cx.notify();
-                        }))
-                    })),
+                        "Device connected with no exposed storage — unlock your phone and pick File Transfer (MTP).",
+                    ),
+            )
+            .child(
+                div()
+                    .id("refresh-storages-btn")
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(theme.warning)
+                    .text_color(theme.accent_text)
+                    .text_size(px(11.0))
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.worker.send(WorkerCommand::RefreshStorages);
+                        cx.notify();
+                    }))
+                    .child("Refresh Storages"),
             )
             .into_any_element()
     }
@@ -1700,22 +2259,51 @@ impl RustyMtpApp {
             )
             .child(
                 div()
-                    .id("retry-busy-usb")
-                    .px_2()
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(theme.warning)
-                    .text_color(theme.accent_text)
-                    .text_size(px(11.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.connection_busy = false;
-                        this.connection_error = None;
-                        this.worker
-                            .send(WorkerCommand::ScanDevices { auto_connect: true });
-                        cx.notify();
-                    }))
-                    .child("Retry"),
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id("kill-ptpcamerad-btn")
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(theme.warning)
+                            .text_color(theme.accent_text)
+                            .text_size(px(11.0))
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.connection_busy = false;
+                                this.connection_error = None;
+                                this.status_message = Some("Stopping ptpcamerad & reconnecting...".into());
+                                this.worker.send(WorkerCommand::KillPtpCameraAndRetry);
+                                cx.notify();
+                            }))
+                            .child("Stop ptpcamerad & Retry"),
+                    )
+                    .child(
+                        div()
+                            .id("retry-busy-usb")
+                            .px_2()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(theme.bg_badge)
+                            .text_color(theme.text_primary)
+                            .text_size(px(11.0))
+                            .whitespace_nowrap()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.bg_row_hover))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.connection_busy = false;
+                                this.connection_error = None;
+                                this.worker
+                                    .send(WorkerCommand::ScanDevices { auto_connect: true });
+                                cx.notify();
+                            }))
+                            .child("Retry"),
+                    ),
             )
             .into_any_element()
     }
@@ -1878,77 +2466,6 @@ impl RustyMtpApp {
         row.into_any_element()
     }
 
-    fn render_storage_bar(&self, theme: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
-        let active_id = self.device_pane.active_storage_id;
-        let active_info = self.device_pane.active_storage();
-
-        let cap_label = active_info
-            .map(|s| {
-                format!(
-                    "{} free / {}",
-                    format_size(s.free_space_bytes),
-                    format_size(s.max_capacity)
-                )
-            })
-            .unwrap_or_default();
-
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_2()
-            .py(px(4.0))
-            .bg(theme.bg_pane_header)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .children(self.device_pane.storages.iter().enumerate().map(|(idx, st)| {
-                        let sid = st.storage_id;
-                        let selected = active_id == Some(sid);
-                        div()
-                            .id(SharedString::from(format!("storage-{idx}")))
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(if selected {
-                                theme.accent
-                            } else {
-                                theme.bg_badge
-                            })
-                            .text_color(if selected {
-                                theme.accent_text
-                            } else {
-                                theme.text_secondary
-                            })
-                            .text_size(px(11.0))
-                            .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(if selected {
-                                    theme.accent_hover
-                                } else {
-                                    theme.bg_row_hover
-                                })
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_storage(sid, cx);
-                            }))
-                            .child(st.description.clone())
-                    })),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_muted)
-                    .child(cap_label),
-            )
-            .into_any_element()
-    }
-
     fn render_filter_bar(
         &self,
         side: PaneSide,
@@ -1976,13 +2493,19 @@ impl RustyMtpApp {
             })
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_1()
+                    .min_w_0()
                     .text_size(px(11.5))
-                    .text_color(theme.text_primary)
-                    .child(if pane.filter_active {
-                        format!("Filter: {}|", pane.filter_query)
-                    } else {
-                        format!("Filter: {}", pane.filter_query)
-                    }),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(theme.text_muted)
+                            .child("Filter:"),
+                    )
+                    .child(render_text_input(&pane.filter_input, "Type to filter…", theme)),
             )
             .child(
                 div()
@@ -1998,7 +2521,7 @@ impl RustyMtpApp {
                         let cfg = this.config.clone();
                         let p = this.pane_mut(side);
                         p.filter_active = false;
-                        p.filter_query.clear();
+                        p.filter_input.clear();
                         p.recompute_visible(&cfg);
                         cx.notify();
                     }))
@@ -2019,16 +2542,78 @@ impl RustyMtpApp {
             PaneSide::Device => "dev-pr",
         };
 
-        let (label, is_danger) = match &pane.inline_prompt {
+        let mut is_danger = false;
+        let prompt_content: AnyElement = match &pane.inline_prompt {
             InlinePrompt::None => return div().into_any_element(),
-            InlinePrompt::NewFolder { input } => (format!("New folder: {input}|"), false),
-            InlinePrompt::Rename { input, .. } => (format!("Rename to: {input}|"), false),
+            InlinePrompt::NewFolder { input } => div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child("New folder:"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .max_w(px(340.0))
+                        .px_2()
+                        .py(px(2.5))
+                        .rounded(px(4.0))
+                        .bg(theme.bg_input)
+                        .border_1()
+                        .border_color(theme.border_focus)
+                        .text_size(px(12.0))
+                        .child(render_text_input(input, "Folder name", theme)),
+                )
+                .into_any_element(),
+            InlinePrompt::Rename { input, .. } => div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child("Rename to:"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .max_w(px(340.0))
+                        .px_2()
+                        .py(px(2.5))
+                        .rounded(px(4.0))
+                        .bg(theme.bg_input)
+                        .border_1()
+                        .border_color(theme.border_focus)
+                        .text_size(px(12.0))
+                        .child(render_text_input(input, "New name", theme)),
+                )
+                .into_any_element(),
             InlinePrompt::ConfirmDelete { targets } => {
-                if targets.len() == 1 {
-                    (format!("Delete '{}'?", targets[0].2), true)
+                is_danger = true;
+                let label = if targets.len() == 1 {
+                    format!("Delete '{}'?", targets[0].2)
                 } else {
-                    (format!("Delete {} selected items?", targets.len()), true)
-                }
+                    format!("Delete {} selected items?", targets.len())
+                };
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(theme.danger)
+                    .child(label)
+                    .into_any_element()
             }
         };
 
@@ -2046,20 +2631,12 @@ impl RustyMtpApp {
             } else {
                 theme.border_focus
             })
-            .child(
-                div()
-                    .text_size(px(12.0))
-                    .text_color(if is_danger {
-                        theme.danger
-                    } else {
-                        theme.text_primary
-                    })
-                    .child(label),
-            )
+            .child(prompt_content)
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .flex_shrink_0()
                     .gap_1p5()
                     .child(
                         div()
@@ -2290,6 +2867,7 @@ impl RustyMtpApp {
         &self,
         side: PaneSide,
         is_active: bool,
+        grid_cols: usize,
         theme: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2361,7 +2939,25 @@ impl RustyMtpApp {
         }
 
         let pane = self.pane(side);
+        let right_click_bg = cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+            cx.stop_propagation();
+            this.active_pane = side;
+            this.appearance_open = false;
+            this.column_menu_pos = None;
+            this.context_menu = Some(ContextMenuState {
+                pos: ev.position,
+                side,
+                target: None,
+            });
+            window.focus(&this.focus_handle, cx);
+            cx.notify();
+        });
+
         if pane.loading && pane.visible_entries.is_empty() {
+            let loading_msg = pane
+                .loading_progress
+                .map(|(loaded, total)| format!("Loading device directory ({loaded} / {total})..."))
+                .unwrap_or_else(|| "Loading device directory...".into());
             return div()
                 .flex_1()
                 .min_h_0()
@@ -2370,7 +2966,8 @@ impl RustyMtpApp {
                 .justify_center()
                 .text_size(px(12.0))
                 .text_color(theme.text_muted)
-                .child("Loading device directory...")
+                .on_mouse_down(MouseButton::Right, right_click_bg)
+                .child(loading_msg)
                 .into_any_element();
         }
 
@@ -2383,7 +2980,8 @@ impl RustyMtpApp {
                 .justify_center()
                 .text_size(px(12.0))
                 .text_color(theme.text_muted)
-                .child(if pane.filter_query.is_empty() {
+                .on_mouse_down(MouseButton::Right, right_click_bg)
+                .child(if pane.filter_input.text.is_empty() {
                     "Empty folder"
                 } else {
                     "No matching items"
@@ -2402,14 +3000,36 @@ impl RustyMtpApp {
         let scroll_handle = pane.scroll_handle.clone();
         let item_count = match self.config.view_mode {
             ViewMode::List => pane.visible_entries.len(),
-            ViewMode::Grid => pane.visible_entries.len().div_ceil(GRID_COLUMNS),
+            ViewMode::Grid => pane.visible_entries.len().div_ceil(grid_cols.max(1)),
         };
 
         div()
             .flex_1()
             .min_h_0()
             .w_full()
+            .flex()
+            .flex_col()
             .overflow_hidden()
+            .on_mouse_down(MouseButton::Right, right_click_bg)
+            .when_some(
+                (pane.loading).then_some(pane.loading_progress).flatten(),
+                |el, (loaded, total)| {
+                    el.child(
+                        div()
+                            .h(px(20.0))
+                            .w_full()
+                            .px_2p5()
+                            .flex()
+                            .items_center()
+                            .bg(theme.bg_pane_header)
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .text_size(px(10.5))
+                            .text_color(theme.accent)
+                            .child(format!("Streaming listing: {loaded} / {total} items…")),
+                    )
+                },
+            )
             .child(
                 uniform_list(
                     list_id,
@@ -2441,6 +3061,7 @@ impl RustyMtpApp {
                                         this,
                                         side,
                                         row_idx,
+                                        grid_cols,
                                         is_active,
                                         &theme_copy,
                                         cx,
@@ -2450,13 +3071,14 @@ impl RustyMtpApp {
                         }
                     }),
                 )
+                .flex_1()
                 .size_full()
                 .track_scroll(&scroll_handle),
             )
             .into_any_element()
     }
 
-    fn render_status_bar(&self, theme: &ThemeColors) -> AnyElement {
+    fn render_status_bar(&self, theme: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
         let pane = self.pane(self.active_pane);
         let (sel_count, sel_bytes) = pane.selection_stats();
         let total_items = pane.visible_entries.len();
@@ -2471,6 +3093,36 @@ impl RustyMtpApp {
                 String::new()
             }
         );
+
+        let mut active_total: u64 = 0;
+        let mut active_done: u64 = 0;
+        let mut active_jobs = 0usize;
+        for job in &self.transfers {
+            if job.status.is_active() {
+                active_jobs += 1;
+                match job.status {
+                    TransferStatus::Queued => {
+                        active_total = active_total.saturating_add(job.total_bytes);
+                    }
+                    TransferStatus::InProgress {
+                        bytes_transferred,
+                        total_bytes,
+                        ..
+                    } => {
+                        active_done = active_done.saturating_add(bytes_transferred);
+                        active_total =
+                            active_total.saturating_add(total_bytes.max(job.total_bytes));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let progress_frac = if active_total > 0 {
+            (active_done as f64 / active_total as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let progress_pct = (progress_frac * 100.0).round() as u32;
 
         let right = self
             .status_message
@@ -2497,6 +3149,46 @@ impl RustyMtpApp {
                     .text_color(theme.text_secondary)
                     .child(left),
             )
+            .when(active_jobs > 0 && !self.transfer_drawer_open, |el| {
+                el.child(
+                    div()
+                        .id("status-progress-pill")
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_1p5()
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(theme.bg_badge)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.bg_row_hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.transfer_drawer_open = true;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .w(px(64.0))
+                                .h(px(5.0))
+                                .rounded(px(2.5))
+                                .bg(theme.bg_input)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(progress_frac))
+                                        .bg(theme.accent),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(theme.text_primary)
+                                .child(format!("{active_jobs} running · {progress_pct}%")),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex_shrink_0()
@@ -2505,6 +3197,261 @@ impl RustyMtpApp {
                     .child(right),
             )
             .into_any_element()
+    }
+
+    fn render_context_menu(
+        &self,
+        menu: &ContextMenuState,
+        viewport: gpui::Size<Pixels>,
+        theme: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let side = menu.side;
+        let has_device = self.connected_device_label.is_some();
+        let can_mutate = side == PaneSide::Local || has_device;
+        let menu_w = 218.0f32;
+        let est_h = if menu.target.is_some() { 260.0f32 } else { 188.0f32 };
+        let max_x = (f32::from(viewport.width) - menu_w - 8.0).max(8.0);
+        let max_y = (f32::from(viewport.height) - est_h - 8.0).max(8.0);
+        let left = f32::from(menu.pos.x).clamp(8.0, max_x);
+        let top = f32::from(menu.pos.y).clamp(8.0, max_y);
+
+        let item_row = |id: &'static str, label: String, enabled: bool, danger: bool| {
+            let mut row = div()
+                .id(id)
+                .px_2()
+                .py(px(4.0))
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .text_size(px(11.5))
+                .truncate()
+                .text_color(if !enabled {
+                    theme.text_muted
+                } else if danger {
+                    theme.danger
+                } else {
+                    theme.text_primary
+                });
+            if enabled {
+                row = row.cursor_pointer().hover(|s| s.bg(theme.bg_row_hover));
+            }
+            row.child(label)
+        };
+
+        let mut container = div()
+            .id("file-context-menu")
+            .absolute()
+            .top(px(top))
+            .left(px(left))
+            .w(px(menu_w))
+            .p_1p5()
+            .rounded(px(8.0))
+            .bg(theme.bg_popover)
+            .border_1()
+            .border_color(theme.border_focus)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+        if let Some(target) = menu.target.clone() {
+            let sel_count = self.pane(side).selected_ids.len().max(1);
+            let transfer_label = match side {
+                PaneSide::Local => format!("Send to Device ({sel_count}) →"),
+                PaneSide::Device => format!("← Copy to Mac ({sel_count})"),
+            };
+            let target_open = target.clone();
+            let target_name = target.name.clone();
+            let target_path = match side {
+                PaneSide::Local => target.id.clone(),
+                PaneSide::Device => {
+                    let base = self.device_pane.path_string();
+                    if base.ends_with('/') {
+                        format!("{base}{}", target.name)
+                    } else {
+                        format!("{base}/{}", target.name)
+                    }
+                }
+            };
+            let reveal_path = PathBuf::from(&target.id);
+
+            container = container
+                .child(
+                    item_row(
+                        "ctx-open",
+                        if target.is_folder {
+                            "Open Folder".into()
+                        } else if side == PaneSide::Local {
+                            "Reveal in Finder".into()
+                        } else {
+                            "Download to Mac".into()
+                        },
+                        true,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        this.open_entry(side, &target_open, cx);
+                    })),
+                )
+                .child(
+                    item_row("ctx-transfer", transfer_label, has_device, false).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            if has_device {
+                                this.transfer_selected_from(side, cx);
+                            }
+                        }),
+                    ),
+                )
+                .when(target.is_folder, |el| {
+                    el.child(
+                        item_row(
+                            "ctx-sync-folder",
+                            "Sync Folder (Skip Same Size)".into(),
+                            has_device,
+                            false,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            if has_device {
+                                this.sync_selected_or_current(side, cx);
+                            }
+                        })),
+                    )
+                })
+                .child(div().my_1().h(px(1.0)).w_full().bg(theme.border))
+                .child(
+                    item_row("ctx-rename", "Rename…".into(), can_mutate, false).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            if can_mutate {
+                                this.start_rename(side, cx);
+                            }
+                        }),
+                    ),
+                )
+                .child(
+                    item_row(
+                        "ctx-delete",
+                        format!("Delete ({sel_count})…"),
+                        can_mutate,
+                        true,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        if can_mutate {
+                            this.start_delete(side, cx);
+                        }
+                    })),
+                )
+                .child(div().my_1().h(px(1.0)).w_full().bg(theme.border))
+                .child(
+                    item_row("ctx-copy-name", "Copy Name".into(), true, false).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(target_name.clone()));
+                            this.status_message = Some(format!("Copied '{}'", target_name));
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    item_row("ctx-copy-path", "Copy Path".into(), true, false).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            cx.write_to_clipboard(ClipboardItem::new_string(target_path.clone()));
+                            this.status_message = Some("Copied path".into());
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .when(side == PaneSide::Local, |el| {
+                    el.child(
+                        item_row("ctx-reveal-finder", "Reveal in Finder".into(), true, false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                reveal_in_file_manager(&reveal_path);
+                                cx.notify();
+                            })),
+                    )
+                });
+        } else {
+            let local_dir = self.local_pane.local_path.clone();
+            container = container
+                .child(
+                    item_row("ctx-new-folder", "New Folder…".into(), can_mutate, false).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            if can_mutate {
+                                this.start_new_folder(side, cx);
+                            }
+                        }),
+                    ),
+                )
+                .child(
+                    item_row("ctx-refresh", "Refresh".into(), true, false).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.refresh_pane(side, cx);
+                        },
+                    )),
+                )
+                .child(
+                    item_row("ctx-select-all", "Select All".into(), true, false).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.context_menu = None;
+                            this.pane_mut(side).select_all();
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(
+                    item_row(
+                        "ctx-toggle-hidden",
+                        if self.config.show_hidden {
+                            "Hide Dotfiles".into()
+                        } else {
+                            "Show Hidden Files".into()
+                        },
+                        true,
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.context_menu = None;
+                        this.toggle_show_hidden(cx);
+                    })),
+                )
+                .child(
+                    item_row(
+                        "ctx-sync-pane",
+                        "Sync Current Folder (Skip Same Size)".into(),
+                        has_device,
+                        false,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        if has_device {
+                            this.sync_selected_or_current(side, cx);
+                        }
+                    })),
+                )
+                .when(side == PaneSide::Local, |el| {
+                    el.child(div().my_1().h(px(1.0)).w_full().bg(theme.border)).child(
+                        item_row("ctx-open-finder", "Reveal Folder in Finder".into(), true, false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                reveal_in_file_manager(&local_dir);
+                                cx.notify();
+                            })),
+                    )
+                });
+        }
+
+        container.into_any_element()
     }
 
     fn render_column_menu(
@@ -2635,12 +3582,16 @@ impl Focusable for RustyMtpApp {
 
 impl Render for RustyMtpApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = ThemeColors::for_mode(self.config.theme);
+        let theme = ThemeColors::for_mode_and_appearance(self.config.theme, window.appearance());
         let viewport = window.viewport_size();
+        self.config.window_width = f32::from(viewport.width);
+        self.config.window_height = f32::from(viewport.height);
+        self.config.clamp();
+        let grid_cols = compute_grid_columns(&self.config, viewport);
 
         let workspace: AnyElement = match self.config.pane_layout {
-            PaneLayout::LocalOnly => self.render_pane(PaneSide::Local, &theme, cx),
-            PaneLayout::DeviceOnly => self.render_pane(PaneSide::Device, &theme, cx),
+            PaneLayout::LocalOnly => self.render_pane(PaneSide::Local, grid_cols, &theme, cx),
+            PaneLayout::DeviceOnly => self.render_pane(PaneSide::Device, grid_cols, &theme, cx),
             PaneLayout::Dual => {
                 let (left_side, right_side) = if self.config.swapped {
                     (PaneSide::Device, PaneSide::Local)
@@ -2661,7 +3612,7 @@ impl Render for RustyMtpApp {
                             .h_full()
                             .min_w_0()
                             .min_h_0()
-                            .child(self.render_pane(left_side, &theme, cx)),
+                            .child(self.render_pane(left_side, grid_cols, &theme, cx)),
                     )
                     .child(
                         div()
@@ -2694,7 +3645,7 @@ impl Render for RustyMtpApp {
                             .h_full()
                             .min_w_0()
                             .min_h_0()
-                            .child(self.render_pane(right_side, &theme, cx)),
+                            .child(self.render_pane(right_side, grid_cols, &theme, cx)),
                     )
                     .into_any_element()
             }
@@ -2709,13 +3660,83 @@ impl Render for RustyMtpApp {
             .flex_col()
             .bg(theme.bg_window)
             .text_color(theme.text_primary)
+            .on_action(cx.listener(|_, _: &CloseWindowAction, window, _| {
+                window.remove_window();
+            }))
+            .on_action(cx.listener(|_, _: &MinimizeWindowAction, window, _| {
+                window.minimize_window();
+            }))
+            .on_action(cx.listener(|this, _: &NewFolderAction, _, cx| {
+                this.start_new_folder(this.active_pane, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RenameAction, _, cx| {
+                this.start_rename(this.active_pane, cx);
+            }))
+            .on_action(cx.listener(Self::handle_delete_action))
+            .on_action(cx.listener(|this, _: &TransferSelectedAction, _, cx| {
+                this.transfer_selected_from(this.active_pane, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SyncSelectedAction, _, cx| {
+                this.sync_selected_or_current(this.active_pane, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RefreshAction, _, cx| {
+                this.refresh_pane(this.active_pane, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FilterAction, _, cx| {
+                let pane = this.pane_mut(this.active_pane);
+                pane.filter_active = true;
+                pane.path_edit_active = false;
+                cx.notify();
+            }))
+            .on_action(cx.listener(Self::handle_select_all_action))
+            .on_action(cx.listener(Self::handle_copy_action))
+            .on_action(cx.listener(Self::handle_cut_action))
+            .on_action(cx.listener(Self::handle_paste_action))
+            .on_action(cx.listener(|this, _: &ToggleHiddenAction, _, cx| {
+                this.toggle_show_hidden(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebarAction, _, cx| {
+                this.toggle_sidebar(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTransfersAction, _, cx| {
+                this.transfer_drawer_open = !this.transfer_drawer_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleAppearanceAction, _, cx| {
+                this.column_menu_pos = None;
+                this.context_menu = None;
+                this.appearance_open = !this.appearance_open;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleThemeAction, _, cx| {
+                this.toggle_theme(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ZoomInAction, _, cx| {
+                this.config.zoom_in();
+                this.save_config();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOutAction, _, cx| {
+                this.config.zoom_out();
+                this.save_config();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ResetScaleAction, _, cx| {
+                this.config.reset_scale();
+                this.save_config();
+                cx.notify();
+            }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.appearance_open || this.column_menu_pos.is_some() {
+                    if this.appearance_open
+                        || this.column_menu_pos.is_some()
+                        || this.context_menu.is_some()
+                    {
                         this.appearance_open = false;
                         this.column_menu_pos = None;
+                        this.context_menu = None;
                         cx.notify();
                     }
                 }),
@@ -2723,8 +3744,10 @@ impl Render for RustyMtpApp {
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 if this.dragging_split {
                     let win_w = f32::from(window.viewport_size().width).max(320.0);
-                    let x = f32::from(ev.position.x);
-                    this.config.split_ratio = (x / win_w).clamp(0.2, 0.8);
+                    let sidebar_w = if this.config.show_sidebar { 164.0 } else { 0.0 };
+                    let avail = (win_w - sidebar_w).max(320.0);
+                    let x = (f32::from(ev.position.x) - sidebar_w).max(0.0);
+                    this.config.split_ratio = (x / avail).clamp(0.2, 0.8);
                     cx.notify();
                 } else if let Some(col_drag) = this.dragging_col {
                     let delta = f32::from(ev.position.x) - col_drag.start_x;
@@ -2756,12 +3779,24 @@ impl Render for RustyMtpApp {
                     .min_h_0()
                     .w_full()
                     .p_1p5()
-                    .child(workspace),
+                    .flex()
+                    .gap_1p5()
+                    .when(self.config.show_sidebar, |el| {
+                        el.child(render_sidebar(self, &theme, cx))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .h_full()
+                            .child(workspace),
+                    ),
             )
             .when(self.transfer_drawer_open, |el| {
                 el.child(render_transfer_drawer(self, &theme, cx))
             })
-            .child(self.render_status_bar(&theme))
+            .child(self.render_status_bar(&theme, cx))
             .when(self.appearance_open, |el| {
                 el.child(
                     div()
@@ -2773,6 +3808,9 @@ impl Render for RustyMtpApp {
             })
             .when_some(self.column_menu_pos, |el, pos| {
                 el.child(self.render_column_menu(pos, viewport, &theme, cx))
+            })
+            .when_some(self.context_menu.as_ref(), |el, menu| {
+                el.child(self.render_context_menu(menu, viewport, &theme, cx))
             })
     }
 }
@@ -2832,6 +3870,24 @@ fn render_list_row(
     };
     let drag_payload = build_drag_payload(app, side, &entry);
     let entry_for_open = entry.clone();
+    let entry_for_menu = entry.clone();
+    let folder_id_drop = entry.id.clone();
+    let folder_handle_drop = entry.handle;
+    let is_folder = entry.is_folder;
+    let tip_name: SharedString = entry.name.clone().into();
+    let tip_detail: Option<SharedString> = Some(
+        if entry.is_folder {
+            format!("Folder · {}", entry.modified_display)
+        } else {
+            format!(
+                "{} · {} · {}",
+                size_text, entry.modified_display, entry.kind_label
+            )
+        }
+        .into(),
+    );
+    let tip_theme = *theme;
+    let drop_accent = theme.accent;
     let row_id: SharedString = format!(
         "{}-{idx}",
         match side {
@@ -2853,9 +3909,64 @@ fn render_list_row(
         .bg(bg)
         .cursor_pointer()
         .hover(|s| s.bg(if selected { bg } else { theme.bg_row_hover }))
+        .tooltip(move |_, cx| {
+            let detail = tip_detail.clone();
+            let text = tip_name.clone();
+            cx.new(|_| TextTooltip {
+                text,
+                detail,
+                theme: tip_theme,
+            })
+            .into()
+        })
         .on_drag(drag_payload, |payload: &DragPayload, position, _, cx| {
             let p = payload.clone().with_position(position);
             cx.new(|_| p)
+        })
+        .when(is_folder, |el| {
+            el.drag_over::<DragPayload>(move |style, payload: &DragPayload, _, _| {
+                if payload.source_side != side {
+                    style.bg(drop_accent.alpha(0.18))
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(move |this, payload: &DragPayload, _, cx| {
+                if payload.source_side != side {
+                    cx.stop_propagation();
+                    match side {
+                        PaneSide::Local => {
+                            this.enqueue_transfers_with_options(
+                                payload.source_side,
+                                payload.items.clone(),
+                                Some(PathBuf::from(&folder_id_drop)),
+                                None,
+                                this.config.conflict_policy,
+                                cx,
+                            );
+                        }
+                        PaneSide::Device => {
+                            this.enqueue_transfers_with_options(
+                                payload.source_side,
+                                payload.items.clone(),
+                                None,
+                                Some(folder_handle_drop),
+                                this.config.conflict_policy,
+                                cx,
+                            );
+                        }
+                    }
+                }
+            }))
+        })
+        .when(is_folder && side == PaneSide::Device, |el| {
+            el.drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.bg(drop_accent.alpha(0.18))
+            })
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                cx.stop_propagation();
+                this.enqueue_external_uploads(&paths.0, Some(folder_handle_drop), cx);
+            }))
         })
         .on_mouse_down(
             MouseButton::Left,
@@ -2863,6 +3974,7 @@ fn render_list_row(
                 this.active_pane = side;
                 this.appearance_open = false;
                 this.column_menu_pos = None;
+                this.context_menu = None;
                 window.focus(&this.focus_handle, cx);
                 if ev.click_count >= 2 {
                     this.pane_mut(side).select_single(idx);
@@ -2879,6 +3991,25 @@ fn render_list_row(
                 cx.notify();
             }),
         )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.active_pane = side;
+                this.appearance_open = false;
+                this.column_menu_pos = None;
+                if !this.pane(side).selected_ids.contains(&entry_for_menu.id) {
+                    this.pane_mut(side).select_single(idx);
+                }
+                this.context_menu = Some(ContextMenuState {
+                    pos: ev.position,
+                    side,
+                    target: Some(entry_for_menu.clone()),
+                });
+                window.focus(&this.focus_handle, cx);
+                cx.notify();
+            }),
+        )
         .child(
             div()
                 .flex_1()
@@ -2892,7 +4023,9 @@ fn render_list_row(
                     div()
                         .min_w_0()
                         .flex_1()
-                        .truncate()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis_middle()
                         .text_size(px(font_px))
                         .text_color(theme.text_primary)
                         .font_weight(if entry.is_folder {
@@ -2954,19 +4087,21 @@ fn render_grid_row(
     app: &RustyMtpApp,
     side: PaneSide,
     row_idx: usize,
+    grid_cols: usize,
     pane_active: bool,
     theme: &ThemeColors,
     cx: &mut Context<RustyMtpApp>,
 ) -> AnyElement {
+    let cols = grid_cols.max(1);
     let pane = app.pane(side);
     let cfg = &app.config;
-    let start = row_idx * GRID_COLUMNS;
+    let start = row_idx * cols;
     let icon_px = cfg.grid_icon_size;
     let font_px = cfg.font_size;
     let tile_h = (icon_px + font_px * 2.4 + 24.0).round();
 
-    let mut tiles = Vec::with_capacity(GRID_COLUMNS);
-    for col in 0..GRID_COLUMNS {
+    let mut tiles = Vec::with_capacity(cols);
+    for col in 0..cols {
         let idx = start + col;
         if let Some(entry) = pane.visible_entries.get(idx).cloned() {
             let selected = pane.selected_ids.contains(&entry.id);
@@ -2981,6 +4116,17 @@ fn render_grid_row(
             };
             let drag_payload = build_drag_payload(app, side, &entry);
             let entry_for_open = entry.clone();
+            let entry_for_menu = entry.clone();
+            let tip_name: SharedString = entry.name.clone().into();
+            let tip_detail: Option<SharedString> = Some(
+                if entry.is_folder {
+                    "Folder".to_owned()
+                } else {
+                    format!("{} · {}", format_size(entry.size), entry.kind_label)
+                }
+                .into(),
+            );
+            let tip_theme = *theme;
             let tile_id: SharedString = format!(
                 "{}-tile-{idx}",
                 match side {
@@ -3013,6 +4159,16 @@ fn render_grid_row(
                     .gap_1p5()
                     .cursor_pointer()
                     .hover(|s| s.bg(if selected { bg } else { theme.bg_row_hover }))
+                    .tooltip(move |_, cx| {
+                        let detail = tip_detail.clone();
+                        let text = tip_name.clone();
+                        cx.new(|_| TextTooltip {
+                            text,
+                            detail,
+                            theme: tip_theme,
+                        })
+                        .into()
+                    })
                     .on_drag(drag_payload, |payload: &DragPayload, position, _, cx| {
                         let p = payload.clone().with_position(position);
                         cx.new(|_| p)
@@ -3023,6 +4179,7 @@ fn render_grid_row(
                             this.active_pane = side;
                             this.appearance_open = false;
                             this.column_menu_pos = None;
+                            this.context_menu = None;
                             window.focus(&this.focus_handle, cx);
                             if ev.click_count >= 2 {
                                 this.pane_mut(side).select_single(idx);
@@ -3039,12 +4196,33 @@ fn render_grid_row(
                             cx.notify();
                         }),
                     )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.active_pane = side;
+                            this.appearance_open = false;
+                            this.column_menu_pos = None;
+                            if !this.pane(side).selected_ids.contains(&entry_for_menu.id) {
+                                this.pane_mut(side).select_single(idx);
+                            }
+                            this.context_menu = Some(ContextMenuState {
+                                pos: ev.position,
+                                side,
+                                target: Some(entry_for_menu.clone()),
+                            });
+                            window.focus(&this.focus_handle, cx);
+                            cx.notify();
+                        }),
+                    )
                     .child(render_file_icon(entry.kind, icon_px, theme))
                     .child(
                         div()
                             .w_full()
                             .min_w_0()
-                            .truncate()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis_middle()
                             .text_center()
                             .text_size(px(font_px))
                             .text_color(theme.text_primary)

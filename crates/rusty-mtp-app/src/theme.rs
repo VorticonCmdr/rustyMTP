@@ -40,10 +40,6 @@ pub struct ThemeColors {
 }
 
 impl ThemeColors {
-    pub fn for_mode(mode: ThemeMode) -> Self {
-        Self::for_mode_and_appearance(mode, WindowAppearance::Dark)
-    }
-
     pub fn for_mode_and_appearance(mode: ThemeMode, appearance: WindowAppearance) -> Self {
         let effective = match mode {
             ThemeMode::System => match appearance {

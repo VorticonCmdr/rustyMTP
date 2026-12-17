@@ -196,10 +196,6 @@ impl MtpWorkerHandle {
         self.queue_paused.store(paused, Ordering::Relaxed);
     }
 
-    pub fn is_queue_paused(&self) -> bool {
-        self.queue_paused.load(Ordering::Relaxed)
-    }
-
     pub fn try_recv_all(&self) -> Vec<WorkerEvent> {
         let mut out = Vec::new();
         while let Ok(ev) = self.event_rx.try_recv() {

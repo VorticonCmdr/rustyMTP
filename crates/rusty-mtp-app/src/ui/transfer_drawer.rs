@@ -22,6 +22,13 @@ pub fn render_transfer_drawer(
         .count();
     let total_count = app.transfers.len();
     let has_finished = app.transfers.iter().any(|j| j.status.is_finished());
+    let has_failed = app.transfers.iter().any(|j| {
+        matches!(
+            j.status,
+            TransferStatus::Failed { .. } | TransferStatus::Cancelled
+        ) && j.retry_template.is_some()
+    });
+    let paused = app.queue_paused;
 
     div()
         .h(px(188.0))
@@ -104,8 +111,52 @@ pub fn render_transfer_drawer(
                         }))
                         .child(
                             div()
-                                .id("clear-finished-transfers")
+                                .id("pause-resume-transfers")
                                 .ml_2()
+                                .px_2()
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(if paused {
+                                    theme.warning
+                                } else {
+                                    theme.bg_badge
+                                })
+                                .text_color(if paused {
+                                    theme.accent_text
+                                } else {
+                                    theme.text_primary
+                                })
+                                .text_size(px(11.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(if paused { theme.warning } else { theme.bg_row_hover }))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_queue_paused(cx);
+                                }))
+                                .child(if paused { "▶ Resume" } else { "⏸ Pause" }),
+                        )
+                        .child(
+                            div()
+                                .id("retry-failed-transfers")
+                                .px_2()
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(theme.bg_badge)
+                                .text_color(if has_failed {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_muted
+                                })
+                                .text_size(px(11.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.bg_row_hover))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.retry_failed_transfers(cx);
+                                }))
+                                .child("Retry Failed"),
+                        )
+                        .child(
+                            div()
+                                .id("clear-finished-transfers")
                                 .px_2()
                                 .py(px(1.5))
                                 .rounded(px(4.0))
@@ -223,6 +274,10 @@ fn render_job_row(
 
     let job_id = job.id;
     let is_active = job.status.is_active();
+    let can_retry = matches!(
+        job.status,
+        TransferStatus::Failed { .. } | TransferStatus::Cancelled
+    ) && job.retry_template.is_some();
 
     div()
         .px_2()
@@ -245,10 +300,13 @@ fn render_job_row(
                         .flex()
                         .items_center()
                         .gap_1p5()
+                        .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
                         .child(
                             div()
                                 .px_1()
+                                .flex_shrink_0()
                                 .rounded(px(3.0))
                                 .bg(theme.bg_badge)
                                 .text_size(px(11.0))
@@ -261,12 +319,16 @@ fn render_job_row(
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.text_primary)
+                                .truncate()
                                 .child(job.name.clone()),
                         )
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(11.0))
                                 .text_color(theme.text_muted)
+                                .truncate()
                                 .child(format!("{} → {}", job.source_display, job.dest_display)),
                         ),
                 )
@@ -274,11 +336,13 @@ fn render_job_row(
                     div()
                         .flex()
                         .items_center()
+                        .flex_shrink_0()
                         .gap_2()
                         .child(
                             div()
                                 .text_size(px(11.0))
                                 .text_color(status_color)
+                                .whitespace_nowrap()
                                 .child(status_text),
                         )
                         .child(if is_active {
@@ -296,6 +360,22 @@ fn render_job_row(
                                     this.cancel_transfer(job_id, cx);
                                 }))
                                 .child("Cancel")
+                                .into_any_element()
+                        } else if can_retry {
+                            div()
+                                .id(SharedString::from(format!("retry-job-{job_id}")))
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(theme.bg_badge)
+                                .text_size(px(10.5))
+                                .text_color(theme.accent)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.bg_row_hover))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.retry_transfer(job_id, cx);
+                                }))
+                                .child("Retry")
                                 .into_any_element()
                         } else {
                             div().into_any_element()

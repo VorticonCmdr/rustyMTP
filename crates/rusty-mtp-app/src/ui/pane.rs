@@ -6,6 +6,7 @@ use rusty_mtp::StorageInfo;
 
 use crate::config::AppConfig;
 use crate::fs_source::{FileEntry, SortKey, SortOrder, sort_and_filter_entries};
+use crate::ui::text_input::TextInputState;
 
 /// Which side of the explorer a pane represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -36,12 +37,12 @@ pub enum InlinePrompt {
     #[default]
     None,
     NewFolder {
-        input: String,
+        input: TextInputState,
     },
     Rename {
         target_id: String,
         target_handle: Option<u32>,
-        input: String,
+        input: TextInputState,
     },
     ConfirmDelete {
         targets: Vec<(String, Option<u32>, String)>,
@@ -72,10 +73,10 @@ pub struct FilePaneState {
     pub sort_order: SortOrder,
 
     pub filter_active: bool,
-    pub filter_query: String,
+    pub filter_input: TextInputState,
 
     pub path_edit_active: bool,
-    pub path_edit_input: String,
+    pub path_edit_input: TextInputState,
 
     pub inline_prompt: InlinePrompt,
     pub error: Option<String>,
@@ -104,9 +105,9 @@ impl FilePaneState {
             sort_key: SortKey::Name,
             sort_order: SortOrder::Asc,
             filter_active: false,
-            filter_query: String::new(),
+            filter_input: TextInputState::default(),
             path_edit_active: false,
-            path_edit_input: String::new(),
+            path_edit_input: TextInputState::default(),
             inline_prompt: InlinePrompt::None,
             error: None,
             loading: false,
@@ -125,7 +126,7 @@ impl FilePaneState {
     pub fn recompute_visible(&mut self, config: &AppConfig) {
         self.visible_entries = sort_and_filter_entries(
             &self.raw_entries,
-            &self.filter_query,
+            &self.filter_input.text,
             config.show_hidden,
             config.folders_first,
             self.sort_key,

@@ -93,6 +93,13 @@ pub fn render_toolbar(
                         .child("rustyMTP"),
                 )
                 .child(
+                    pill_button("toggle-sidebar", "Places", cfg.show_sidebar, theme).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_sidebar(cx);
+                        }),
+                    ),
+                )
+                .child(
                     div()
                         .flex()
                         .items_center()
@@ -202,6 +209,7 @@ pub fn render_toolbar(
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.column_menu_pos = None;
+                        this.context_menu = None;
                         this.appearance_open = !this.appearance_open;
                         cx.notify();
                     })),
