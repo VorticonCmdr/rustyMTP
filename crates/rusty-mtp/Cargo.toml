@@ -8,11 +8,12 @@ description = "Pure-Rust, zero-C-dependency, WASM-compatible Media Transfer Prot
 
 [features]
 default = ["nusb"]
-nusb = ["dep:nusb"]
+nusb = ["dep:nusb", "dep:futures-core"]
 mock = []
 
 [dependencies]
 nusb = { version = "0.2", optional = true }
+futures-core = { version = "0.3", default-features = false, optional = true }
 
 [dev-dependencies]
 pollster = "0.4"

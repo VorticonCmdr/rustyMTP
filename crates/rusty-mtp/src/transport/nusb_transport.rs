@@ -2,14 +2,27 @@
 
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::pin::Pin;
+#[cfg(not(target_arch = "wasm32"))]
+use std::task::Poll;
+
+#[cfg(not(target_arch = "wasm32"))]
+use futures_core::Stream;
 use nusb::descriptors::TransferType;
-use nusb::transfer::{Bulk, Buffer, Direction, In, Interrupt, Out, TransferError};
+use nusb::transfer::{
+    Buffer, Bulk, ControlIn, ControlOut, ControlType, Direction, In, Interrupt, Out, Recipient,
+    TransferError,
+};
 use nusb::{Device, DeviceInfo, Endpoint, ErrorKind, Interface, MaybeFuture};
 
 use crate::error::{MtpError, Result};
 use crate::transport::MtpTransport;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+const NUSB_BULK_CHUNK_SIZE: usize = 256 * 1024;
+#[cfg(not(target_arch = "wasm32"))]
+const PIPELINE_DEPTH: usize = 4;
 
 async fn resolve_nusb<F: MaybeFuture>(fut: F) -> F::Output {
     #[cfg(not(target_arch = "wasm32"))]
@@ -398,9 +411,160 @@ impl NusbTransport {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn drain_pending_in(ep: &mut Endpoint<Bulk, In>) {
+    ep.cancel_all();
+    while ep.pending() > 0 {
+        let _ = ep.wait_next_complete(Duration::from_secs(1));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn drain_pending_out(ep: &mut Endpoint<Bulk, Out>) {
+    ep.cancel_all();
+    while ep.pending() > 0 {
+        let _ = ep.wait_next_complete(Duration::from_secs(1));
+    }
+}
+
+/// Cross-platform native USB hot-plug event emitted by [`MtpHotplugWatcher`].
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone)]
+pub enum MtpHotplugEvent {
+    /// A USB device was attached (with [`MtpDeviceDescriptor`] if an MTP/PTP interface is present).
+    Connected(Option<MtpDeviceDescriptor>),
+    /// A USB device was detached.
+    Disconnected,
+}
+
+/// Async watcher for native USB hot-plug events backed by `nusb::watch_devices()`.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct MtpHotplugWatcher {
+    watch: nusb::hotplug::HotplugWatch,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MtpHotplugWatcher {
+    /// Start watching OS USB attach/detach notifications.
+    pub fn new() -> Result<Self> {
+        let watch = nusb::watch_devices().map_err(map_nusb_error)?;
+        Ok(Self { watch })
+    }
+
+    /// Wait for the next USB hot-plug event.
+    pub async fn next_event(&mut self) -> Option<MtpHotplugEvent> {
+        std::future::poll_fn(|cx| match Pin::new(&mut self.watch).poll_next(cx) {
+            Poll::Ready(Some(nusb::hotplug::HotplugEvent::Connected(info))) => {
+                let matched_desc = info
+                    .interfaces()
+                    .find(|iface| {
+                        is_mtp_interface_candidate(
+                            iface.class(),
+                            iface.subclass(),
+                            iface.protocol(),
+                            iface.interface_string(),
+                        )
+                    })
+                    .map(|iface| MtpDeviceDescriptor {
+                        vendor_id: info.vendor_id(),
+                        product_id: info.product_id(),
+                        manufacturer: info.manufacturer_string().map(str::to_owned),
+                        product: info.product_string().map(str::to_owned),
+                        serial_number: info.serial_number().map(str::to_owned),
+                        interface_number: iface.interface_number(),
+                        alt_setting: 0,
+                    });
+                Poll::Ready(Some(MtpHotplugEvent::Connected(matched_desc)))
+            }
+            Poll::Ready(Some(nusb::hotplug::HotplugEvent::Disconnected(_))) => {
+                Poll::Ready(Some(MtpHotplugEvent::Disconnected))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        })
+        .await
+    }
+}
+
 impl MtpTransport for NusbTransport {
     fn max_packet_size(&self) -> usize {
         self.out_max_packet_size.max(self.in_max_packet_size)
+    }
+
+    fn bulk_in_chunk_size(&self) -> usize {
+        NUSB_BULK_CHUNK_SIZE
+    }
+
+    fn bulk_out_chunk_size(&self) -> usize {
+        NUSB_BULK_CHUNK_SIZE
+    }
+
+    async fn cancel_transaction<'a>(&'a mut self, tx_id: u32) -> Result<()> {
+        // USB Still Image Capture / MTP class-specific CancelRequest (bRequest = 0x64):
+        // wCancellationCode = 0x4001 (Cancel Transaction) + 32-bit TransactionID.
+        let mut payload = [0u8; 6];
+        payload[..2].copy_from_slice(&0x4001u16.to_le_bytes());
+        payload[2..6].copy_from_slice(&tx_id.to_le_bytes());
+
+        let _ = resolve_nusb(self._interface.control_out(
+            ControlOut {
+                control_type: ControlType::Class,
+                recipient: Recipient::Interface,
+                request: 0x64,
+                value: 0,
+                index: self.interface_number as u16,
+                data: &payload,
+            },
+            Duration::from_secs(2),
+        ))
+        .await;
+
+        // Poll GetDeviceStatus (bRequest = 0x67) until device leaves DeviceBusy (0x2019).
+        for _ in 0..10 {
+            match resolve_nusb(self._interface.control_in(
+                ControlIn {
+                    control_type: ControlType::Class,
+                    recipient: Recipient::Interface,
+                    request: 0x67,
+                    value: 0,
+                    index: self.interface_number as u16,
+                    length: 64,
+                },
+                Duration::from_secs(1),
+            ))
+            .await
+            {
+                Ok(status) if status.len() >= 4 => {
+                    let code = u16::from_le_bytes([status[2], status[3]]);
+                    if code != 0x2019 {
+                        break;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => break,
+            }
+        }
+
+        // Briefly drain any stale packets lingering in the bulk-IN pipe after cancellation.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mps = self.in_max_packet_size.max(64);
+            for _ in 0..4 {
+                let buf = self.ep_in.allocate(mps);
+                let comp = self.ep_in.transfer_blocking(buf, Duration::from_millis(80));
+                match comp.status {
+                    Ok(_) if comp.actual_len > 0 => continue,
+                    Err(TransferError::Stall) => {
+                        let _ = resolve_nusb(self.ep_in.clear_halt()).await;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+
+        Ok(())
     }
 
     async fn bulk_out<'a>(&'a mut self, data: &'a [u8]) -> Result<usize> {
@@ -498,6 +662,136 @@ impl MtpTransport for NusbTransport {
                     cancelled_is_timeout,
                 ))
             }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn bulk_in_pipelined<'a>(&'a mut self, remaining_bytes: u64) -> Result<Vec<u8>> {
+        let mps = self.in_max_packet_size.max(1);
+        let chunk_size = (NUSB_BULK_CHUNK_SIZE / mps).max(1) * mps;
+        let ep_addr = self.ep_in.endpoint_address();
+        let timeout = self.timeout;
+
+        // Keep up to PIPELINE_DEPTH full `chunk_size` reads queued while they fit inside `remaining_bytes`.
+        while self.ep_in.pending() < PIPELINE_DEPTH
+            && (self.ep_in.pending() as u64 + 1).saturating_mul(chunk_size as u64)
+                <= remaining_bytes
+        {
+            let buf = self.ep_in.allocate(chunk_size);
+            self.ep_in.submit(buf);
+        }
+
+        if self.ep_in.pending() == 0 && remaining_bytes > 0 {
+            let rem = remaining_bytes.min(chunk_size as u64) as usize;
+            let req_len = rem.max(mps).div_ceil(mps) * mps;
+            let buf = self.ep_in.allocate(req_len);
+            self.ep_in.submit(buf);
+        }
+
+        let Some(comp) = self.ep_in.wait_next_complete(timeout) else {
+            drain_pending_in(&mut self.ep_in);
+            return Err(MtpError::Timeout(format!(
+                "bulk IN on ep 0x{ep_addr:02X} ({chunk_size} B) timed out after {}ms",
+                timeout.as_millis()
+            )));
+        };
+
+        let req_len = comp.buffer.requested_len();
+        match comp.into_result() {
+            Ok(buf) => Ok(buf.into_vec()),
+            Err(err) => {
+                drain_pending_in(&mut self.ep_in);
+                if matches!(err, TransferError::Stall) {
+                    let _ = resolve_nusb(self.ep_in.clear_halt()).await;
+                }
+                Err(map_transfer_error(
+                    err,
+                    "bulk IN",
+                    ep_addr,
+                    req_len,
+                    timeout,
+                    true,
+                ))
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bulk_in_pipeline_abort(&mut self) {
+        if self.ep_in.pending() > 0 {
+            drain_pending_in(&mut self.ep_in);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn bulk_out_submit<'a>(&'a mut self, data: Vec<u8>) -> Result<()> {
+        let ep_addr = self.ep_out.endpoint_address();
+        let timeout = self.timeout;
+        while self.ep_out.pending() >= PIPELINE_DEPTH {
+            let Some(comp) = self.ep_out.wait_next_complete(timeout) else {
+                drain_pending_out(&mut self.ep_out);
+                return Err(MtpError::Timeout(format!(
+                    "bulk OUT on ep 0x{ep_addr:02X} ({} B) timed out after {}ms",
+                    data.len(),
+                    timeout.as_millis()
+                )));
+            };
+            let req_len = comp.buffer.len();
+            if let Err(err) = comp.status {
+                drain_pending_out(&mut self.ep_out);
+                if matches!(err, TransferError::Stall) {
+                    let _ = resolve_nusb(self.ep_out.clear_halt()).await;
+                }
+                return Err(map_transfer_error(
+                    err,
+                    "bulk OUT",
+                    ep_addr,
+                    req_len,
+                    timeout,
+                    true,
+                ));
+            }
+        }
+
+        self.ep_out.submit(Buffer::from(data));
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn bulk_out_flush<'a>(&'a mut self) -> Result<()> {
+        let ep_addr = self.ep_out.endpoint_address();
+        let timeout = self.timeout;
+        while self.ep_out.pending() > 0 {
+            let Some(comp) = self.ep_out.wait_next_complete(timeout) else {
+                drain_pending_out(&mut self.ep_out);
+                return Err(MtpError::Timeout(format!(
+                    "bulk OUT flush on ep 0x{ep_addr:02X} timed out after {}ms",
+                    timeout.as_millis()
+                )));
+            };
+            let req_len = comp.buffer.len();
+            if let Err(err) = comp.status {
+                drain_pending_out(&mut self.ep_out);
+                if matches!(err, TransferError::Stall) {
+                    let _ = resolve_nusb(self.ep_out.clear_halt()).await;
+                }
+                return Err(map_transfer_error(
+                    err,
+                    "bulk OUT",
+                    ep_addr,
+                    req_len,
+                    timeout,
+                    true,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn bulk_out_abort(&mut self) {
+        if self.ep_out.pending() > 0 {
+            drain_pending_out(&mut self.ep_out);
         }
     }
 }

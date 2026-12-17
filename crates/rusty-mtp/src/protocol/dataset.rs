@@ -251,6 +251,17 @@ impl ObjectInfo {
         }
     }
 
+    /// Attach creation and modification timestamps in PTP format (`YYYYMMDDTHHMMSS`).
+    pub fn with_dates(
+        mut self,
+        created: impl Into<String>,
+        modified: impl Into<String>,
+    ) -> Self {
+        self.date_created = created.into();
+        self.date_modified = modified.into();
+        self
+    }
+
     /// Decode an `ObjectInfo` dataset from wire bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut reader = WireReader::new(bytes);

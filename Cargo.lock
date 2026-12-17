@@ -4023,6 +4023,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 name = "rusty-mtp"
 version = "0.1.0"
 dependencies = [
+ "futures-core",
  "nusb",
  "pollster",
 ]

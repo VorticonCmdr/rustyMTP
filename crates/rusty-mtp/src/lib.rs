@@ -18,6 +18,8 @@ pub use protocol::{
 };
 pub use session::{MtpSession, TransferProgress};
 pub use transport::MtpTransport;
+#[cfg(all(feature = "nusb", not(target_arch = "wasm32")))]
+pub use transport::{MtpHotplugEvent, MtpHotplugWatcher};
 #[cfg(feature = "nusb")]
 pub use transport::{
     MtpDeviceDescriptor, NusbTransport, list_mtp_devices, open_first_device, request_mtp_device,

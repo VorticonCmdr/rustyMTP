@@ -14,10 +14,9 @@ use crate::protocol::container::{
 use crate::protocol::dataset::{
     DeviceInfo, ObjectEntry, ObjectInfo, StorageInfo, decode_object_prop_list,
 };
-use crate::transport::MtpTransport;
+use crate::transport::{MaybeSend, MtpTransport};
 
 const BULK_IN_CHUNK_SIZE: usize = 64 * 1024;
-const BULK_OUT_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Progress snapshot reported during streaming uploads and downloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,16 +152,84 @@ impl<T: MtpTransport> MtpSession<T> {
     }
 
     /// List direct children inside `storage_id` under `parent_handle` (`None` = storage root).
-    ///
-    /// Uses `GetObjectHandles` + `GetObjectInfo` (plus 64-bit `ObjectSize` lookup for `>= 4 GiB`
-    /// files) so directory enumeration is always strictly scoped to `storage_id` and direct
-    /// children on Android devices.
     pub async fn list_dir(
         &mut self,
         storage_id: u32,
         parent_handle: Option<u32>,
     ) -> Result<Vec<ObjectEntry>> {
-        self.list_dir_handles_fallback(storage_id, parent_handle).await
+        let cancel = CancelToken::new();
+        self.list_dir_streaming(storage_id, parent_handle, &cancel, |_, _, _| {})
+            .await
+    }
+
+    /// List direct children progressively, invoking `on_batch(batch, loaded, total)` as entries
+    /// arrive and checking `cancel` between USB calls.
+    ///
+    /// For non-root folders (`parent_handle.is_some()`), tries fast single-transfer
+    /// `GetObjectPropList` first when advertised by the device, falling back cleanly to batched
+    /// `GetObjectHandles` + `GetObjectInfo` (50 items/batch).
+    pub async fn list_dir_streaming<F>(
+        &mut self,
+        storage_id: u32,
+        parent_handle: Option<u32>,
+        cancel: &CancelToken,
+        mut on_batch: F,
+    ) -> Result<Vec<ObjectEntry>>
+    where
+        F: FnMut(&[ObjectEntry], usize, usize) + MaybeSend,
+    {
+        if cancel.is_cancelled() {
+            return Err(MtpError::Cancelled);
+        }
+
+        if parent_handle.is_some()
+            && self
+                .device_info
+                .supports_operation(OperationCode::GetObjectPropList)
+        {
+            match self.list_dir_prop_list(storage_id, parent_handle).await {
+                Ok(entries) => {
+                    let total = entries.len();
+                    on_batch(&entries, total, total);
+                    return Ok(entries);
+                }
+                Err(err @ (MtpError::Disconnected | MtpError::Cancelled)) => return Err(err),
+                Err(_) => {}
+            }
+        }
+
+        const LIST_BATCH_SIZE: usize = 50;
+        let parent_param = parent_handle.unwrap_or(PARENT_ROOT_FOR_LIST);
+        let handles_bytes = self
+            .execute_data_in(
+                OperationCode::GetObjectHandles,
+                &[storage_id, ALL_FORMATS, parent_param],
+            )
+            .await?;
+        let mut reader = WireReader::new(&handles_bytes);
+        let handles = reader.read_u32_array()?;
+        let total = handles.len();
+
+        let mut out = Vec::with_capacity(total);
+        if total == 0 {
+            on_batch(&[], 0, 0);
+            return Ok(out);
+        }
+
+        let mut batch = Vec::with_capacity(LIST_BATCH_SIZE.min(total));
+        for handle in handles {
+            if cancel.is_cancelled() {
+                return Err(MtpError::Cancelled);
+            }
+            let entry = self.object_info(handle).await?;
+            batch.push(entry.clone());
+            out.push(entry);
+            if batch.len() >= LIST_BATCH_SIZE || out.len() == total {
+                on_batch(&batch, out.len(), total);
+                batch.clear();
+            }
+        }
+        Ok(out)
     }
 
     /// List direct children via `GetObjectPropList` when supported by the device.
@@ -186,28 +253,6 @@ impl<T: MtpTransport> MtpSession<T> {
             .into_iter()
             .filter(|e| e.handle != query_handle && e.storage_id == storage_id)
             .collect())
-    }
-
-    async fn list_dir_handles_fallback(
-        &mut self,
-        storage_id: u32,
-        parent_handle: Option<u32>,
-    ) -> Result<Vec<ObjectEntry>> {
-        let parent_param = parent_handle.unwrap_or(PARENT_ROOT_FOR_LIST);
-        let handles_bytes = self
-            .execute_data_in(
-                OperationCode::GetObjectHandles,
-                &[storage_id, ALL_FORMATS, parent_param],
-            )
-            .await?;
-        let mut reader = WireReader::new(&handles_bytes);
-        let handles = reader.read_u32_array()?;
-
-        let mut out = Vec::with_capacity(handles.len());
-        for handle in handles {
-            out.push(self.object_info(handle).await?);
-        }
-        Ok(out)
     }
 
     /// Fetch metadata for a single object by `handle`, resolving 64-bit size if `>= 4 GiB - 1`.
@@ -257,7 +302,7 @@ impl<T: MtpTransport> MtpSession<T> {
         mut on_chunk: F,
     ) -> Result<u64>
     where
-        F: FnMut(&[u8], TransferProgress) -> Result<()>,
+        F: FnMut(&[u8], TransferProgress) -> Result<()> + MaybeSend,
     {
         self.execute_data_in_stream(
             OperationCode::GetObject,
@@ -267,6 +312,64 @@ impl<T: MtpTransport> MtpSession<T> {
             &mut on_chunk,
         )
         .await
+    }
+
+    /// Returns `true` when the device advertises range-read support for an object of `total_size`.
+    pub fn supports_partial_download(&self, total_size: u64) -> bool {
+        if self
+            .device_info
+            .supports_operation(OperationCode::GetPartialObject64)
+        {
+            return true;
+        }
+        self.device_info
+            .supports_operation(OperationCode::GetPartialObject)
+            && total_size <= u32::MAX as u64
+    }
+
+    /// Resume downloading an object starting from `start_offset` (or start from 0 via `GetObject`
+    /// when `start_offset == 0`).
+    pub async fn download_stream_from<F>(
+        &mut self,
+        handle: u32,
+        start_offset: u64,
+        total_size: u64,
+        cancel: &CancelToken,
+        mut on_chunk: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(&[u8], TransferProgress) -> Result<()> + MaybeSend,
+    {
+        if start_offset == 0 {
+            return self
+                .download_stream(handle, Some(total_size), cancel, on_chunk)
+                .await;
+        }
+        if start_offset >= total_size {
+            return Ok(total_size);
+        }
+
+        const PARTIAL_CHUNK: u64 = 4 * 1024 * 1024;
+        let mut offset = start_offset;
+        while offset < total_size {
+            if cancel.is_cancelled() {
+                return Err(MtpError::Cancelled);
+            }
+            let want = (total_size - offset).min(PARTIAL_CHUNK) as u32;
+            let bytes = self.download_partial(handle, offset, want).await?;
+            if bytes.is_empty() {
+                break;
+            }
+            offset += bytes.len() as u64;
+            on_chunk(
+                &bytes,
+                TransferProgress {
+                    bytes_transferred: offset,
+                    total_bytes: Some(total_size),
+                },
+            )?;
+        }
+        Ok(offset)
     }
 
     /// Read a byte range from an object using `GetPartialObject64` (or `GetPartialObject` if
@@ -338,17 +441,48 @@ impl<T: MtpTransport> MtpSession<T> {
         filename: &str,
         total_size: u64,
         cancel: &CancelToken,
+        read_chunk: F,
+    ) -> Result<u32>
+    where
+        F: FnMut(&mut [u8], TransferProgress) -> Result<usize> + MaybeSend,
+    {
+        self.upload_stream_with_modified(
+            storage_id,
+            parent_handle,
+            filename,
+            total_size,
+            None,
+            cancel,
+            read_chunk,
+        )
+        .await
+    }
+
+    /// Stream-upload a file while preserving a PTP `DateModified` (`YYYYMMDDTHHMMSS`) timestamp
+    /// inside the initial `SendObjectInfo` dataset.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upload_stream_with_modified<F>(
+        &mut self,
+        storage_id: u32,
+        parent_handle: Option<u32>,
+        filename: &str,
+        total_size: u64,
+        date_modified: Option<&str>,
+        cancel: &CancelToken,
         mut read_chunk: F,
     ) -> Result<u32>
     where
-        F: FnMut(&mut [u8], TransferProgress) -> Result<usize>,
+        F: FnMut(&mut [u8], TransferProgress) -> Result<usize> + MaybeSend,
     {
         if cancel.is_cancelled() {
             return Err(MtpError::Cancelled);
         }
 
         let parent_param = parent_handle.unwrap_or(PARENT_ROOT_FOR_SEND);
-        let info = ObjectInfo::new_file(storage_id, parent_handle, filename, total_size);
+        let mut info = ObjectInfo::new_file(storage_id, parent_handle, filename, total_size);
+        if let Some(ts) = date_modified {
+            info = info.with_dates(ts, ts);
+        }
         let info_bytes = info.encode()?;
 
         let resp = self
@@ -569,7 +703,7 @@ impl<T: MtpTransport> MtpSession<T> {
         on_chunk: &mut F,
     ) -> Result<u64>
     where
-        F: FnMut(&[u8], TransferProgress) -> Result<()>,
+        F: FnMut(&[u8], TransferProgress) -> Result<()> + MaybeSend,
     {
         if cancel.is_cancelled() {
             return Err(MtpError::Cancelled);
@@ -578,15 +712,16 @@ impl<T: MtpTransport> MtpSession<T> {
         let tx_id = self.alloc_tx_id();
         self.send_command(op, tx_id, params).await?;
 
+        let read_size = self.transport.bulk_in_chunk_size().max(BULK_IN_CHUNK_SIZE);
         let mut first = self
             .transport
-            .bulk_in(BULK_IN_CHUNK_SIZE)
+            .bulk_in(read_size)
             .await
             .map_err(|e| annotate_timeout(e, op, "Data IN phase"))?;
         if first.is_empty() {
             first = self
                 .transport
-                .bulk_in(BULK_IN_CHUNK_SIZE)
+                .bulk_in(read_size)
                 .await
                 .map_err(|e| annotate_timeout(e, op, "Data IN phase"))?;
         }
@@ -660,37 +795,39 @@ impl<T: MtpTransport> MtpSession<T> {
             None => first.len() % mps != 0,
         };
 
-        // Track whether the data phase ended on an exact multiple of max_packet_size.
-        let mut last_packet_len = first.len();
-
         while !stream_terminated_by_short_packet {
             if cancel.is_cancelled() {
+                self.transport.bulk_in_pipeline_abort();
+                let _ = self.transport.cancel_transaction(tx_id).await;
                 return Err(MtpError::Cancelled);
             }
-            let chunk = self
-                .transport
-                .bulk_in(BULK_IN_CHUNK_SIZE)
-                .await
-                .map_err(|e| annotate_timeout(e, op, "Data IN phase"))?;
+            let chunk = match expected_payload_len {
+                Some(exp) => self.transport.bulk_in_pipelined(exp - received).await,
+                None => self.transport.bulk_in(read_size).await,
+            }
+            .map_err(|e| annotate_timeout(e, op, "Data IN phase"))?;
             if chunk.is_empty() {
-                // ZLP marks end of data phase.
-                last_packet_len = 0;
                 break;
             }
-            last_packet_len = chunk.len();
             let take = match expected_payload_len {
                 Some(exp) => ((exp - received) as usize).min(chunk.len()),
                 None => chunk.len(),
             };
             if take > 0 {
                 received += take as u64;
-                on_chunk(
+                if let Err(err) = on_chunk(
                     &chunk[..take],
                     TransferProgress {
                         bytes_transferred: received,
                         total_bytes: total_for_progress,
                     },
-                )?;
+                ) {
+                    self.transport.bulk_in_pipeline_abort();
+                    if matches!(err, MtpError::Cancelled) {
+                        let _ = self.transport.cancel_transaction(tx_id).await;
+                    }
+                    return Err(err);
+                }
             }
             if expected_payload_len.is_some() && chunk.len() > take {
                 trailing.extend_from_slice(&chunk[take..]);
@@ -700,11 +837,8 @@ impl<T: MtpTransport> MtpSession<T> {
                 None => chunk.len() % mps != 0,
             };
         }
+        self.transport.bulk_in_pipeline_abort();
 
-        // Note: if expected_payload_len was Some(exp) and (12 + exp) % mps == 0,
-        // `read_response_container_with_prefix` skips any trailing ZLP automatically and consumes
-        // any Response container bytes coalesced into the tail of the Data read.
-        let _ = last_packet_len;
         self.read_response_container_with_prefix(op, tx_id, trailing)
             .await?;
         Ok(received)
@@ -745,7 +879,7 @@ impl<T: MtpTransport> MtpSession<T> {
         read_chunk: &mut F,
     ) -> Result<ResponseContainer>
     where
-        F: FnMut(&mut [u8], TransferProgress) -> Result<usize>,
+        F: FnMut(&mut [u8], TransferProgress) -> Result<usize> + MaybeSend,
     {
         if cancel.is_cancelled() {
             return Err(MtpError::Cancelled);
@@ -755,36 +889,41 @@ impl<T: MtpTransport> MtpSession<T> {
         self.send_command(op, tx_id, params).await?;
 
         let mps = self.transport.max_packet_size().max(1);
-        let chunk_cap = ((BULK_OUT_CHUNK_SIZE / mps).max(1)) * mps;
-        let mut buf = vec![0u8; chunk_cap.max(CONTAINER_HEADER_LEN + mps)];
-
+        let chunk_cap = ((self.transport.bulk_out_chunk_size() / mps).max(1)) * mps;
         let header = ContainerHeader {
             length: data_container_length(total_payload_len),
             container_type: ContainerType::Data,
             code: op.as_u16(),
             transaction_id: tx_id,
         };
+        let mut first_buf = vec![0u8; chunk_cap.max(CONTAINER_HEADER_LEN + mps)];
         let mut hdr_bytes = Vec::with_capacity(CONTAINER_HEADER_LEN);
         header.encode(&mut hdr_bytes);
-        buf[..CONTAINER_HEADER_LEN].copy_from_slice(&hdr_bytes);
+        first_buf[..CONTAINER_HEADER_LEN].copy_from_slice(&hdr_bytes);
 
         let mut sent: u64 = 0;
-
-        // Pack the 12-byte Data container header together with the first payload bytes so USB
-        // does not observe an early short packet on the header alone when payload is non-empty.
         let mut first_fill = CONTAINER_HEADER_LEN;
-        while sent < total_payload_len && first_fill < buf.len() {
+        while sent < total_payload_len && first_fill < first_buf.len() {
             if cancel.is_cancelled() {
+                let _ = self.transport.cancel_transaction(tx_id).await;
                 return Err(MtpError::Cancelled);
             }
-            let max_wanted = ((total_payload_len - sent) as usize).min(buf.len() - first_fill);
-            let n = read_chunk(
-                &mut buf[first_fill..first_fill + max_wanted],
+            let max_wanted = ((total_payload_len - sent) as usize).min(first_buf.len() - first_fill);
+            let n = match read_chunk(
+                &mut first_buf[first_fill..first_fill + max_wanted],
                 TransferProgress {
                     bytes_transferred: sent,
                     total_bytes: Some(total_payload_len),
                 },
-            )?;
+            ) {
+                Ok(n) => n,
+                Err(err) => {
+                    if matches!(err, MtpError::Cancelled) {
+                        let _ = self.transport.cancel_transaction(tx_id).await;
+                    }
+                    return Err(err);
+                }
+            };
             if n == 0 {
                 return Err(MtpError::Protocol(format!(
                     "unexpected EOF from upload source after {sent} of {total_payload_len} bytes"
@@ -793,27 +932,42 @@ impl<T: MtpTransport> MtpSession<T> {
             first_fill += n;
             sent += n as u64;
         }
+        first_buf.truncate(first_fill);
+        let mut last_write_len = first_buf.len();
         self.transport
-            .bulk_out(&buf[..first_fill])
+            .bulk_out_submit(first_buf)
             .await
             .map_err(|e| annotate_timeout(e, op, "Data OUT phase"))?;
-        let mut last_write_len = first_fill;
 
         while sent < total_payload_len {
             if cancel.is_cancelled() {
+                self.transport.bulk_out_abort();
+                let _ = self.transport.cancel_transaction(tx_id).await;
                 return Err(MtpError::Cancelled);
             }
+            let target = ((total_payload_len - sent) as usize).min(chunk_cap);
+            let mut buf = vec![0u8; target];
             let mut filled = 0usize;
-            while sent < total_payload_len && filled < chunk_cap {
-                let max_wanted = ((total_payload_len - sent) as usize).min(chunk_cap - filled);
-                let n = read_chunk(
+            while filled < buf.len() {
+                let max_wanted = buf.len() - filled;
+                let n = match read_chunk(
                     &mut buf[filled..filled + max_wanted],
                     TransferProgress {
                         bytes_transferred: sent,
                         total_bytes: Some(total_payload_len),
                     },
-                )?;
+                ) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        self.transport.bulk_out_abort();
+                        if matches!(err, MtpError::Cancelled) {
+                            let _ = self.transport.cancel_transaction(tx_id).await;
+                        }
+                        return Err(err);
+                    }
+                };
                 if n == 0 {
+                    self.transport.bulk_out_abort();
                     return Err(MtpError::Protocol(format!(
                         "unexpected EOF from upload source after {sent} of {total_payload_len} bytes"
                     )));
@@ -821,11 +975,16 @@ impl<T: MtpTransport> MtpSession<T> {
                 filled += n;
                 sent += n as u64;
             }
+            buf.truncate(filled);
+            last_write_len = buf.len();
             self.transport
-                .bulk_out(&buf[..filled])
+                .bulk_out_submit(buf)
                 .await
                 .map_err(|e| annotate_timeout(e, op, "Data OUT phase"))?;
-            last_write_len = filled;
+        }
+
+        if let Err(err) = self.transport.bulk_out_flush().await {
+            return Err(annotate_timeout(err, op, "Data OUT phase"));
         }
 
         // Send ZLP if total container length (12 + payload) ended on an exact USB packet boundary.
@@ -1180,5 +1339,226 @@ mod tests {
         assert_eq!(session.device_info().model, "Pixel 9a");
         let downloaded = block_on(session.download_to_vec(1)).unwrap();
         assert_eq!(downloaded, file_payload);
+    }
+
+    #[test]
+    fn streaming_dir_listing_prop_list_batched_fallback_and_cancel() {
+        // 1. PropList fast path for subfolder
+        let transport = MockTransport::sample_android(MockOptions {
+            supports_prop_list: true,
+            ..Default::default()
+        });
+        let mut session = block_on(MtpSession::open(transport)).unwrap();
+        let root = block_on(session.list_dir(0x0001_0001, None)).unwrap();
+        let dcim = root.iter().find(|e| e.name == "DCIM").unwrap();
+
+        let cancel = CancelToken::new();
+        let mut batches = 0usize;
+        let listed = block_on(session.list_dir_streaming(
+            0x0001_0001,
+            Some(dcim.handle),
+            &cancel,
+            |batch, loaded, total| {
+                batches += 1;
+                assert_eq!(loaded, total);
+                assert_eq!(batch.len(), total);
+            },
+        ))
+        .unwrap();
+        assert_eq!(batches, 1);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Camera");
+
+        // 2. Handles fallback with >50 items emits multiple batches
+        let fallback_transport = MockTransport::new(MockOptions {
+            supports_prop_list: false,
+            ..Default::default()
+        });
+        for i in 0..75u32 {
+            fallback_transport.add_file(
+                0x0001_0001,
+                0,
+                &format!("IMG_{i:04}.jpg"),
+                vec![i as u8; 16],
+            );
+        }
+        let mut fb_session = block_on(MtpSession::open(fallback_transport)).unwrap();
+        let mut batch_progress = Vec::new();
+        let all = block_on(fb_session.list_dir_streaming(
+            0x0001_0001,
+            None,
+            &CancelToken::new(),
+            |batch, loaded, total| {
+                batch_progress.push((batch.len(), loaded, total));
+            },
+        ))
+        .unwrap();
+        assert_eq!(all.len(), 75);
+        assert_eq!(batch_progress, vec![(50, 50, 75), (25, 75, 75)]);
+
+        // 3. Cancelled listing aborts cleanly
+        let cancel_mid = CancelToken::new();
+        let err = block_on(fb_session.list_dir_streaming(
+            0x0001_0001,
+            None,
+            &cancel_mid,
+            |_batch, _loaded, _total| {
+                cancel_mid.cancel();
+            },
+        ))
+        .unwrap_err();
+        assert_eq!(err, MtpError::Cancelled);
+    }
+
+    #[test]
+    fn resume_partial_download_and_preserve_upload_modified() {
+        let transport = MockTransport::new(MockOptions::default());
+        let mut session = block_on(MtpSession::open(transport)).unwrap();
+
+        let payload: Vec<u8> = (0..10_000).map(|i| (i % 251) as u8).collect();
+        let mut offset = 0usize;
+        let handle = block_on(session.upload_stream_with_modified(
+            0x0001_0001,
+            None,
+            "holiday.bin",
+            payload.len() as u64,
+            Some("20250615T143022"),
+            &CancelToken::new(),
+            |buf: &mut [u8], _| {
+                if offset >= payload.len() {
+                    return Ok(0);
+                }
+                let n = (payload.len() - offset).min(buf.len());
+                buf[..n].copy_from_slice(&payload[offset..offset + n]);
+                offset += n;
+                Ok(n)
+            },
+        ))
+        .unwrap();
+
+        let entry = block_on(session.object_info(handle)).unwrap();
+        assert_eq!(entry.date_modified.as_deref(), Some("20250615T143022"));
+        assert!(session.supports_partial_download(payload.len() as u64));
+
+        // Download first 3,000 bytes then resume remaining 7,000 bytes.
+        let mut resumed = payload[..3_000].to_vec();
+        let total = block_on(session.download_stream_from(
+            handle,
+            3_000,
+            payload.len() as u64,
+            &CancelToken::new(),
+            |chunk, _| {
+                resumed.extend_from_slice(chunk);
+                Ok(())
+            },
+        ))
+        .unwrap();
+        assert_eq!(total, payload.len() as u64);
+        assert_eq!(resumed, payload);
+    }
+
+    struct CancelSpyTransport {
+        cancelled_txs: Vec<u32>,
+        in_chunks: std::collections::VecDeque<Vec<u8>>,
+        max_packet_size: usize,
+    }
+
+    impl MtpTransport for CancelSpyTransport {
+        fn max_packet_size(&self) -> usize {
+            self.max_packet_size
+        }
+
+        async fn bulk_out<'a>(&'a mut self, data: &'a [u8]) -> Result<usize> {
+            Ok(data.len())
+        }
+
+        async fn bulk_in<'a>(&'a mut self, _max_len: usize) -> Result<Vec<u8>> {
+            Ok(self.in_chunks.pop_front().unwrap_or_default())
+        }
+
+        async fn interrupt_in<'a>(&'a mut self, _max_len: usize) -> Result<Vec<u8>> {
+            Ok(Vec::new())
+        }
+
+        async fn cancel_transaction<'a>(&'a mut self, tx_id: u32) -> Result<()> {
+            self.cancelled_txs.push(tx_id);
+            self.in_chunks.clear();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mid_transfer_cancel_sends_cancel_transaction() {
+        let open_resp = ResponseContainer {
+            code: ResponseCode::Ok,
+            transaction_id: 0,
+            params: vec![],
+        }
+        .encode()
+        .unwrap();
+        let dev_info_payload = build_minimal_device_info_bytes();
+        let mut dev_info_pkt =
+            encode_data_container(OperationCode::GetDeviceInfo, 1, &dev_info_payload);
+        dev_info_pkt.extend_from_slice(
+            &ResponseContainer {
+                code: ResponseCode::Ok,
+                transaction_id: 1,
+                params: vec![],
+            }
+            .encode()
+            .unwrap(),
+        );
+
+        // Prepare GetObject (tx_id = 2) with 16 KiB payload split into 1024-byte chunks.
+        let file_data = encode_data_container(OperationCode::GetObject, 2, &[0xAB; 16_384]);
+        let chunks: Vec<Vec<u8>> = file_data.chunks(1024).map(|c| c.to_vec()).collect();
+        let mut queue = std::collections::VecDeque::from([open_resp, dev_info_pkt]);
+        queue.extend(chunks);
+
+        let transport = CancelSpyTransport {
+            cancelled_txs: Vec::new(),
+            in_chunks: queue,
+            max_packet_size: 512,
+        };
+        let mut session = block_on(MtpSession::open(transport)).unwrap();
+
+        let cancel_dl = CancelToken::new();
+        let err = block_on(session.download_stream(1, Some(16_384), &cancel_dl, |_, _| {
+            cancel_dl.cancel();
+            Ok(())
+        }))
+        .unwrap_err();
+        assert_eq!(err, MtpError::Cancelled);
+        assert_eq!(session.transport().cancelled_txs, vec![2]);
+
+        let cancel_ul = CancelToken::new();
+        let mut ul_calls = 0usize;
+        let send_info_resp = ResponseContainer {
+            code: ResponseCode::Ok,
+            transaction_id: 3,
+            params: vec![0x0001_0001, 0, 99],
+        }
+        .encode()
+        .unwrap();
+        session.transport_mut().in_chunks.push_back(send_info_resp);
+
+        let err = block_on(session.upload_stream(
+            0x0001_0001,
+            None,
+            "abort.bin",
+            200_000,
+            &cancel_ul,
+            |buf, _| {
+                ul_calls += 1;
+                if ul_calls == 2 {
+                    cancel_ul.cancel();
+                }
+                buf.fill(7);
+                Ok(buf.len())
+            },
+        ))
+        .unwrap_err();
+        assert_eq!(err, MtpError::Cancelled);
+        assert_eq!(session.transport().cancelled_txs, vec![2, 4]);
     }
 }
