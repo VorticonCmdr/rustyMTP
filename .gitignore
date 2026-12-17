@@ -1,3 +1,37 @@
-/target
-.DS_Store
+# Rust / Cargo build outputs
+/target/
 **/*.rs.bk
+*.pdb
+
+# WASM / web build artifacts
+/dist/
+/_site/
+/web/pkg/
+/web/dist/
+/crates/rusty-mtp-web/pkg/
+wasm-pack.log
+.trunk/
+
+# macOS & OS metadata / packaging intermediates
+.DS_Store
+._*
+.AppleDouble
+.LSOverride
+Thumbs.db
+*.iconset/
+*.dmg
+
+# Editors & IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Environment, logs & partial transfer files
+.env
+.env.*
+*.log
+*.part
+*.rustymtp.part
+/tmp/

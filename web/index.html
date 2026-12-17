@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en" data-theme="auto" data-density="compact">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rustyMTP Web — WebUSB + WASM Android File Explorer</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="toolbar">
+      <div class="toolbar-group">
+        <div class="brand">
+          <img src="./favicon.svg" alt="" class="brand-icon" width="20" height="20">
+          <span class="brand-name">rustyMTP</span>
+          <span class="badge">WebUSB · WASM</span>
+        </div>
+        <button id="btn-connect-usb" class="btn btn-primary" type="button">
+          Connect Android (WebUSB)
+        </button>
+        <button id="btn-connect-mock" class="btn" type="button">
+          Try Mock Device
+        </button>
+        <button id="btn-disconnect" class="btn hidden" type="button">
+          Disconnect
+        </button>
+      </div>
+
+      <div class="toolbar-group">
+        <button id="btn-sidebar" class="btn btn-toggle" type="button" title="Toggle Places sidebar">
+          Places
+        </button>
+        <div class="segmented" role="group" aria-label="View mode">
+          <button id="btn-view-list" class="seg-btn active" type="button">List</button>
+          <button id="btn-view-grid" class="seg-btn" type="button">Grid</button>
+        </div>
+        <select id="select-density" class="select" aria-label="UI Density">
+          <option value="ultra-compact">Ultra-Compact</option>
+          <option value="compact" selected>Compact</option>
+          <option value="comfortable">Comfortable</option>
+        </select>
+        <button id="btn-theme" class="btn" type="button" title="Cycle theme (Auto / Light / Dark)">
+          ◐ Auto
+        </button>
+        <a
+          class="btn btn-link"
+          href="https://github.com/VorticonCmdr/rustyMTP"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          GitHub ↗
+        </a>
+      </div>
+    </header>
+
+    <div id="webusb-banner" class="banner banner-info hidden">
+      <span>
+        <strong>WebUSB not available in this browser.</strong>
+        Connect a real Android phone over USB using Chromium browsers (Chrome, Edge, Brave, or Opera) over HTTPS, or click <strong>Try Mock Device</strong> right now to explore the simulated Pixel device.
+      </span>
+      <button id="btn-close-webusb-banner" class="banner-close" type="button" aria-label="Dismiss">×</button>
+    </div>
+
+    <div id="error-banner" class="banner banner-error hidden">
+      <div id="error-text" class="banner-body"></div>
+      <button id="btn-close-error" class="banner-close" type="button" aria-label="Dismiss">×</button>
+    </div>
+
+    <div class="workspace">
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-section-title">Places</div>
+        <nav class="places-list" aria-label="Device Places">
+          <button class="place-btn" type="button" data-place="">
+            <span class="place-glyph">⌂</span>
+            <span>Device Root</span>
+          </button>
+          <button class="place-btn" type="button" data-place="DCIM/Camera">
+            <span class="place-glyph">📷</span>
+            <span>DCIM / Camera</span>
+          </button>
+          <button class="place-btn" type="button" data-place="Download">
+            <span class="place-glyph">⬇</span>
+            <span>Download</span>
+          </button>
+          <button class="place-btn" type="button" data-place="Pictures">
+            <span class="place-glyph">🖼</span>
+            <span>Pictures</span>
+          </button>
+          <button class="place-btn" type="button" data-place="Music">
+            <span class="place-glyph">♪</span>
+            <span>Music</span>
+          </button>
+          <button class="place-btn" type="button" data-place="Documents">
+            <span class="place-glyph">📄</span>
+            <span>Documents</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-section-title sidebar-hint-title">Tips</div>
+        <div class="sidebar-hint">
+          <p>Drop files anywhere into the pane to upload with modified timestamps preserved.</p>
+          <p>Right-click rows or empty space for actions. Press <kbd>⌘F</kbd> / <kbd>Ctrl+F</kbd> to filter.</p>
+        </div>
+      </aside>
+
+      <main id="pane-main" class="pane-main">
+        <div id="storage-bar" class="storage-bar hidden">
+          <div id="device-label" class="device-label"></div>
+          <div id="storage-pills" class="storage-pills"></div>
+          <div id="capacity-wrap" class="capacity-wrap">
+            <div class="capacity-track">
+              <div id="capacity-fill" class="capacity-fill"></div>
+            </div>
+            <span id="capacity-text" class="capacity-text"></span>
+          </div>
+        </div>
+
+        <div class="action-bar">
+          <div class="nav-group">
+            <button id="btn-back" class="btn btn-icon" type="button" disabled title="Back">←</button>
+            <button id="btn-up" class="btn btn-icon" type="button" disabled title="Parent folder (Backspace)">↑</button>
+            <div id="breadcrumbs" class="breadcrumbs" aria-label="Current path">
+              <span class="crumb-muted">Not connected</span>
+            </div>
+          </div>
+
+          <div class="ops-group">
+            <input
+              id="filter-input"
+              class="filter-input"
+              type="search"
+              placeholder="Filter…"
+              aria-label="Filter items"
+              disabled
+            >
+            <input id="file-picker" type="file" multiple class="hidden">
+            <button id="btn-upload" class="btn" type="button" disabled>+ Upload</button>
+            <button id="btn-new-folder" class="btn" type="button" disabled>+ New Folder</button>
+            <button id="btn-refresh" class="btn" type="button" disabled>Refresh</button>
+          </div>
+        </div>
+
+        <div id="pane-content" class="pane-content" tabindex="0">
+          <div id="empty-welcome" class="empty-state">
+            <div class="empty-card">
+              <img src="./favicon.svg" alt="" width="44" height="44">
+              <h2>Browse your Android over WebUSB</h2>
+              <p>
+                Everything runs locally in your browser using <code>rusty-mtp</code> compiled to WebAssembly—no native helper, server, or uploads.
+              </p>
+              <div class="empty-actions">
+                <button id="btn-welcome-usb" class="btn btn-primary" type="button">Connect Android (WebUSB)</button>
+                <button id="btn-welcome-mock" class="btn" type="button">Try Mock Device</button>
+              </div>
+              <p class="empty-note">
+                On Android: plug in USB and choose <strong>File Transfer / MTP</strong>. If macOS complains the device is busy, quit Image Capture/Photos or run <code>killall ptpcamerad</code>.
+              </p>
+            </div>
+          </div>
+
+          <div id="list-view" class="list-view hidden">
+            <div class="list-header" role="row">
+              <button class="col-header col-name" type="button" data-sort="name">Name</button>
+              <button class="col-header col-size" type="button" data-sort="size">Size</button>
+              <button class="col-header col-date" type="button" data-sort="modified">Date Modified</button>
+              <button class="col-header col-kind" type="button" data-sort="kind">Kind</button>
+              <div class="col-header col-actions">Actions</div>
+            </div>
+            <div id="list-rows" class="list-rows" role="list"></div>
+          </div>
+
+          <div id="grid-view" class="grid-view hidden"></div>
+
+          <div id="empty-folder" class="empty-state hidden">
+            <div class="empty-folder-text">Folder is empty (or no items match filter). Drop files here to upload.</div>
+          </div>
+
+          <div id="drop-overlay" class="drop-overlay hidden">
+            <div class="drop-overlay-box">Drop files to upload to current folder</div>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <div id="transfer-strip" class="transfer-strip hidden">
+      <div class="transfer-meta">
+        <span id="transfer-label" class="transfer-label"></span>
+        <span id="transfer-stats" class="transfer-stats"></span>
+      </div>
+      <div class="transfer-bar-wrap">
+        <div id="transfer-bar-fill" class="transfer-bar-fill"></div>
+      </div>
+      <button id="btn-cancel-transfer" class="btn btn-danger" type="button">Cancel</button>
+    </div>
+
+    <footer class="status-bar">
+      <span id="status-left">Ready</span>
+      <span id="status-right">rusty-mtp · wasm32 WebUSB</span>
+    </footer>
+  </div>
+
+  <div id="context-menu" class="context-menu hidden" role="menu"></div>
+
+  <div id="prompt-backdrop" class="modal-backdrop hidden">
+    <form id="prompt-form" class="modal-card">
+      <h3 id="prompt-title">Prompt</h3>
+      <input id="prompt-input" class="modal-input" type="text" autocomplete="off">
+      <div class="modal-actions">
+        <button id="prompt-cancel" class="btn" type="button">Cancel</button>
+        <button class="btn btn-primary" type="submit">OK</button>
+      </div>
+    </form>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

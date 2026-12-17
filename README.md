@@ -1,23 +1,37 @@
 # rustyMTP
 
-A fast, native Rust + [GPUI](https://gpui.rs) (Taffy layout, Metal GPU rendering) alternative to [OpenMTP](https://github.com/ganeshrvel/openmtp), paired with a standalone, zero-C-dependency, WebUSB/WASM-compatible `rusty-mtp` protocol crate.
+A fast, pure-Rust + [GPUI](https://gpui.rs) (Taffy layout, Metal GPU rendering) alternative to [OpenMTP](https://github.com/ganeshrvel/openmtp), paired with a standalone, zero-C-dependency, WebUSB/WASM-compatible `rusty-mtp` protocol crate and a live browser edition.
+
+**Live WebUSB / WASM Demo:** [https://vorticoncmdr.github.io/rustyMTP/](https://vorticoncmdr.github.io/rustyMTP/)  
+*(Connect a real Android phone over WebUSB in Chrome/Edge/Brave/Opera, or click **Try Mock Device** in any browser.)*
 
 ## Highlights
 
-- **Compact & Flexible File Explorer:** Starts compact (`12.5px` font, `14px` list icons, `26px` row height) instead of oversized rows and icons. Live controls for density presets (`Ultra-Compact`, `Compact`, `Comfortable`, `Spacious`), independent font/icon sizing, toggleable & resizable columns (`Size`, `Modified`, `Kind`), List/Grid views, and Dark/Light themes — persisted to `~/Library/Application Support/rustymtp/config.toml` on macOS.
-- **Native GPUI Dual-Pane UI:** Resizable split divider, single/dual-pane layout, swap panes, storage switcher (Internal / SD Card), instant directory caching, inline folder creation/rename/delete, and virtualized `uniform_list` scrolling.
-- **Bidirectional Transfers & Queue:** Drag-and-drop or `F5` / `Cmd+Shift+C` between Mac and Device, recursive folder transfers, `>4 GiB` file support, progress/speed/ETA tracking, cancellation, and `Rename` / `Overwrite` / `Skip` conflict handling.
-- **Reusable `rusty-mtp` Crate:** Pure-Rust MTP/PTP implementation built on `nusb` (works natively and on `wasm32-unknown-unknown` via WebUSB). See [crates/rusty-mtp/README.md](crates/rusty-mtp/README.md).
+### Native macOS Desktop Explorer (`rusty-mtp-app`)
+- **Compact, Customizable Explorer:** Defaults to a crisp compact density (`12.5px` font, `14px` icons, `26px` rows) with live presets (`Ultra-Compact`, `Compact`, `Comfortable`, `Spacious`), independent font/icon sizing, List & Grid views, and toggleable/resizable Finder-style columns (`Name`, `Size`, `Date Modified`, `Kind`).
+- **Native macOS Craft:** Full macOS menu bar (`rustyMTP`, `File`, `Edit`, `View`, `Window`), standard shortcuts, right-click context menus on files/folders/empty pane space, Finder `ExternalPaths` drag-and-drop directly onto Device folders, and `Auto` Light/Dark theme synced to system appearance.
+- **Places Sidebar & Ergonomic Navigation:** Collapsible `Places` sidebar (Mac shortcuts + Android `DCIM/Camera`, `Download`, `Pictures`, `Music`, `Documents`), full UTF-8 inline text editing (`Filter`, `Path Bar`, `New Folder`, `Rename` with `Cmd+A/C/X/V` & word jump/delete), middle-ellipsis truncation, and hover tooltips.
+- **Reliable Transfers & Sync:** Transfer queue with Pause/Resume, per-row Retry / Retry Failed, progress/speed/ETA tracking, completion notifications, and `Rename` / `Overwrite` / `Skip` / `Skip if Same Size` conflict policies.
+- **macOS Device Ergonomics:** Debounced USB hot-plug detection (`nusb::watch_devices()`), Android lock-screen detection (`Refresh Storages`), and a one-click **Stop `ptpcamerad` & Retry** recovery button when macOS claims the USB interface.
+
+### Reusable Protocol Core (`rusty-mtp`) & WASM Browser App (`rusty-mtp-web`)
+- **Pure-Rust MTP/PTP Stack:** Built on `nusb` (works natively and on `wasm32-unknown-unknown` via WebUSB) with zero C/libusb dependencies. See [crates/rusty-mtp/README.md](crates/rusty-mtp/README.md).
+- **High-Throughput & Spec-Compliant Transfers:** 4-deep `256 KiB` pipelined USB Bulk IN/OUT transfers, real mid-transfer USB `CancelRequest` (`0x64`) + `GetDeviceStatus` (`0x67`), `>4 GiB` file support (`0xFFFF_FFFF` sentinel), and ZLP handling.
+- **Fast Listings, Timestamps & Resume:** Streaming directory listings (`GetObjectPropList` fast path + 50-item batched `GetObjectHandles` fallback), `DateModified` preservation on upload and download, and resumable partial downloads via `GetPartialObject` / `GetPartialObject64` (`0x95C1`).
+- **In-Browser WebUSB Explorer:** Static frontend under `web/` powered by `crates/rusty-mtp-web` compiled to WebAssembly, deployed automatically to GitHub Pages.
 
 ## Workspace Layout
 
-- `crates/rusty-mtp` — standalone, WASM-ready MTP protocol + `nusb` + `MockTransport` crate
-- `crates/rusty-mtp-app` — pure-GPUI desktop application (`rustymtp` binary)
-- `packaging/macos` — `Info.plist` and macOS `.app` bundle builder
+- `crates/rusty-mtp` — Standalone, `std::fs`-free, WASM-ready MTP protocol + `nusb` + `MockTransport` crate
+- `crates/rusty-mtp-app` — Pure-GPUI dual-pane desktop application (`rustymtp` binary)
+- `crates/rusty-mtp-web` — `wasm-bindgen` WebUSB + Mock browser bindings crate
+- `web/` — Zero-bundler static HTML/CSS/JS frontend for the WASM WebUSB explorer
+- `packaging/macos/` — `Info.plist`, app icon, and `.app` bundle builder script
+- `.github/workflows/pages.yml` — Automated GitHub Pages WASM build and deploy workflow
 
 ## Quick Start
 
-### Run the Desktop App
+### 1. Run the Native Desktop App
 
 ```bash
 # Connect your Android phone in "File Transfer / MTP" mode and run:
@@ -27,13 +41,27 @@ cargo run -p rusty-mtp-app
 cargo run -p rusty-mtp-app -- --mock
 ```
 
-### Build a macOS `.app` Bundle
+### 2. Build & Install the macOS `.app` Bundle
 
 ```bash
 ./packaging/macos/bundle.sh
+cp -R target/release/bundle/rustyMTP.app /Applications/
+
+# If copying to another Mac via AirDrop/download, clear quarantine if prompted:
+xattr -dr com.apple.quarantine /Applications/rustyMTP.app
 ```
 
-### Run CLI Smoke-Test Examples (`rusty-mtp`)
+### 3. Build & Preview the WASM WebUSB App Locally
+
+Requires [`wasm-pack`](https://rustwasm.github.io/wasm-pack/installer/) and the `wasm32-unknown-unknown` Rust target (`rustup target add wasm32-unknown-unknown`):
+
+```bash
+wasm-pack build crates/rusty-mtp-web --target web --release --out-dir ../../web/pkg
+python3 -m http.server -d web 8080
+# Open http://localhost:8080 (WebUSB works on localhost and HTTPS)
+```
+
+### 4. Run CLI Smoke-Test Examples (`rusty-mtp`)
 
 ```bash
 cargo run -p rusty-mtp --example ls
@@ -44,28 +72,46 @@ cargo run -p rusty-mtp --example push -- ./photo.jpg Download
 cargo run -p rusty-mtp --example ls --features mock -- --mock
 ```
 
-## Keyboard Shortcuts
+## Keyboard Shortcuts (Desktop App)
 
 | Shortcut | Action |
 | --- | --- |
 | `Tab` | Switch active pane |
 | `Up` / `Down` | Move selection (`Shift` extends selection) |
-| `Enter` | Open folder / reveal local file / copy device file |
+| `Enter` | Open folder / reveal local file / download device file |
 | `Backspace` / `Cmd+Up` | Go to parent folder |
 | `Cmd+[` / `Cmd+]` | Back / Forward |
 | `F5` / `Cmd+Shift+C` | Transfer selected items to opposite pane |
 | `Cmd+F` | Filter current pane |
-| `Cmd+L` | Edit local path |
+| `Cmd+L` | Edit current path bar |
 | `Cmd+N` | Create folder |
 | `F2` | Rename selected item |
 | `Cmd+Backspace` | Delete selected items |
 | `Cmd+.` | Toggle hidden files |
 | `Cmd+R` | Refresh active pane |
+| `Cmd+B` | Toggle Places sidebar |
 | `Cmd+=` / `Cmd+-` / `Cmd+0` | Zoom font & icons in / out / reset |
 
 ## macOS USB Troubleshooting (`ptpcamerad`)
 
-macOS automatically launches `ptpcamerad` when an Android phone or camera connects, which can claim exclusive USB access and block MTP apps. If `rustyMTP` reports the USB interface is busy:
+macOS automatically launches `ptpcamerad` when an Android phone or camera connects, which can claim exclusive USB access and block MTP apps.
 
-1. Quit **Image Capture**, **Photos**, and **Preview**.
-2. Run `killall ptpcamerad` (or `sudo killall ptpcamerad`) in Terminal and click **Retry**.
+- **In `rustyMTP` Desktop:** Click the **Stop `ptpcamerad` & Retry** button directly in the device error banner.
+- **In Terminal (or before connecting via WebUSB in Chrome):**
+  ```bash
+  killall ptpcamerad
+  ```
+  *(Quit **Image Capture**, **Photos**, and **Preview** first if macOS respawns it.)*
+
+## Verification Commands
+
+```bash
+cargo test --workspace
+cargo check -p rusty-mtp --target wasm32-unknown-unknown
+cargo check -p rusty-mtp --no-default-features
+cargo check -p rusty-mtp-web --target wasm32-unknown-unknown
+```
+
+## License
+
+Dual-licensed under `MIT OR Apache-2.0`.
