@@ -934,7 +934,13 @@ function wireEvents() {
 }
 
 async function boot() {
-  applyTheme(state.theme);
+  const params = new URLSearchParams(window.location.search);
+  const queryTheme = params.get('theme');
+  if (queryTheme === 'dark' || queryTheme === 'light' || queryTheme === 'auto') {
+    applyTheme(queryTheme);
+  } else {
+    applyTheme(state.theme);
+  }
   applyDensity(state.density);
   applySidebar(state.sidebarOpen);
   applyView(state.view);
@@ -945,11 +951,15 @@ async function boot() {
     await init();
     state.client = new WebMtpClient();
     const hasUsb = webusb_supported();
-    els.webusbBanner.classList.toggle('hidden', hasUsb);
+    const autoMock = params.get('mock') === '1' || params.get('mock') === 'true';
+    els.webusbBanner.classList.toggle('hidden', hasUsb || autoMock);
     if (!hasUsb) {
       els.btnConnectUsb.title = 'WebUSB requires Chrome, Edge, Brave, or Opera over HTTPS';
     }
     setStatus('WASM module ready');
+    if (autoMock) {
+      await connect('mock');
+    }
   } catch (err) {
     showError(`Failed to initialize WebAssembly module: ${err}`);
     setStatus('WASM load failed');

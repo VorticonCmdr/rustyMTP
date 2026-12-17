@@ -147,6 +147,7 @@ pub struct ColumnDrag {
 /// Root pure-GPUI application state for `rustyMTP`.
 pub struct RustyMtpApp {
     pub config: AppConfig,
+    persist_config: bool,
     pub focus_handle: FocusHandle,
     pub active_pane: PaneSide,
     pub local_pane: FilePaneState,
@@ -181,13 +182,22 @@ pub struct RustyMtpApp {
 
 impl Drop for RustyMtpApp {
     fn drop(&mut self) {
-        self.config.save();
+        self.save_config();
     }
 }
 
 impl RustyMtpApp {
-    pub fn new(start_mock: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let config = AppConfig::load();
+    pub fn new(
+        start_mock: bool,
+        device_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut config = AppConfig::load();
+        if device_only {
+            config.pane_layout = PaneLayout::DeviceOnly;
+            config.show_sidebar = true;
+        }
         let focus_handle = cx.focus_handle();
 
         cx.observe_window_appearance(window, |_, _, cx| {
@@ -236,8 +246,13 @@ impl RustyMtpApp {
 
         let mut app = Self {
             config,
+            persist_config: !device_only,
             focus_handle,
-            active_pane: PaneSide::Local,
+            active_pane: if device_only {
+                PaneSide::Device
+            } else {
+                PaneSide::Local
+            },
             local_pane,
             device_pane,
             worker,
@@ -521,7 +536,9 @@ impl RustyMtpApp {
     }
 
     fn save_config(&self) {
-        self.config.save();
+        if self.persist_config {
+            self.config.save();
+        }
     }
 
     fn pane(&self, side: PaneSide) -> &FilePaneState {

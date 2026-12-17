@@ -22,6 +22,7 @@ use crate::ui::app::{
 
 fn main() {
     let start_mock = std::env::args().any(|arg| arg == "--mock");
+    let device_only = std::env::args().any(|arg| arg == "--device-only");
     let cfg = AppConfig::load();
     let initial_size = size(px(cfg.window_width), px(cfg.window_height));
 
@@ -136,7 +137,7 @@ fn main() {
                 ..Default::default()
             },
             move |window, cx| {
-                let view = cx.new(|cx| RustyMtpApp::new(start_mock, window, cx));
+                let view = cx.new(|cx| RustyMtpApp::new(start_mock, device_only, window, cx));
                 let focus = view.read(cx).focus_handle.clone();
                 window.focus(&focus, cx);
                 view

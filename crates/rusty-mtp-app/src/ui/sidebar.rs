@@ -5,6 +5,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
+use crate::config::PaneLayout;
 use crate::theme::ThemeColors;
 use crate::ui::app::RustyMtpApp;
 
@@ -78,7 +79,12 @@ pub fn render_sidebar(
     theme: &ThemeColors,
     cx: &mut Context<RustyMtpApp>,
 ) -> AnyElement {
-    let mac_places = collect_mac_places();
+    let show_mac_places = app.config.pane_layout != PaneLayout::DeviceOnly;
+    let mac_places = if show_mac_places {
+        collect_mac_places()
+    } else {
+        Vec::new()
+    };
     let device_connected =
         app.connected_device_label.is_some() && app.device_pane.active_storage_id.is_some();
 
@@ -102,61 +108,66 @@ pub fn render_sidebar(
         .flex_col()
         .gap_2()
         .overflow_hidden()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .px_1p5()
-                        .py(px(2.0))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_muted)
-                        .child("Mac Places"),
-                )
-                .children(mac_places.into_iter().enumerate().map(|(i, place)| {
-                    let active = app.local_pane.local_path == place.path;
-                    let target = place.path;
-                    div()
-                        .id(SharedString::from(format!("sb-mac-{i}")))
-                        .px_2()
-                        .py(px(4.0))
-                        .rounded(px(4.0))
-                        .text_size(px(11.5))
-                        .truncate()
-                        .bg(if active {
-                            theme.bg_row_selected
-                        } else {
-                            gpui::rgba(0x00000000)
-                        })
-                        .text_color(if active {
-                            theme.text_primary
-                        } else {
-                            theme.text_secondary
-                        })
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .cursor_pointer()
-                        .hover(|s| {
-                            if active {
-                                s.bg(theme.bg_row_selected)
+        .when(show_mac_places, |el| {
+            el.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(2.0))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.text_muted)
+                            .child("Mac Places"),
+                    )
+                    .children(mac_places.into_iter().enumerate().map(|(i, place)| {
+                        let active = app.local_pane.local_path == place.path;
+                        let target = place.path;
+                        div()
+                            .id(SharedString::from(format!("sb-mac-{i}")))
+                            .px_2()
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .text_size(px(11.5))
+                            .truncate()
+                            .bg(if active {
+                                theme.bg_row_selected
                             } else {
-                                s.bg(theme.bg_row_hover).text_color(theme.text_primary)
-                            }
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.navigate_local(target.clone(), true, cx);
-                        }))
-                        .child(place.label)
-                })),
-        )
+                                gpui::rgba(0x00000000)
+                            })
+                            .text_color(if active {
+                                theme.text_primary
+                            } else {
+                                theme.text_secondary
+                            })
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .cursor_pointer()
+                            .hover(|s| {
+                                if active {
+                                    s.bg(theme.bg_row_selected)
+                                } else {
+                                    s.bg(theme.bg_row_hover).text_color(theme.text_primary)
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.navigate_local(target.clone(), true, cx);
+                            }))
+                            .child(place.label)
+                    })),
+            )
+        })
+        .when(show_mac_places && device_connected, |el| {
+            el.child(div().h(px(1.0)).w_full().bg(theme.border))
+        })
         .when(device_connected, |el| {
-            el.child(div().h(px(1.0)).w_full().bg(theme.border)).child(
+            el.child(
                 div()
                     .flex()
                     .flex_col()

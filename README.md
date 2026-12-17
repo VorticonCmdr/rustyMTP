@@ -2,8 +2,10 @@
 
 A fast, pure-Rust + [GPUI](https://gpui.rs) (Taffy layout, Metal GPU rendering) alternative to [OpenMTP](https://github.com/ganeshrvel/openmtp), paired with a standalone, zero-C-dependency, WebUSB/WASM-compatible `rusty-mtp` protocol crate and a live browser edition.
 
-**Live WebUSB / WASM Demo:** [https://vorticoncmdr.github.io/rustyMTP/](https://vorticoncmdr.github.io/rustyMTP/)  
-*(Connect a real Android phone over WebUSB in Chrome/Edge/Brave/Opera, or click **Try Mock Device** in any browser.)*
+**Live WebUSB / WASM Demo:** [https://www.decompile.tools/rustyMTP/](https://www.decompile.tools/rustyMTP/) ([Instant Mock Demo](https://www.decompile.tools/rustyMTP/?mock=1))  
+*(Connect a real Android phone over WebUSB in Chrome/Edge/Brave/Opera, or try the built-in Mock Android device in any browser.)*
+
+![rustyMTP Mock Android Connection](docs/screenshot-mock.png)
 
 ## Highlights
 
@@ -28,8 +30,19 @@ A fast, pure-Rust + [GPUI](https://gpui.rs) (Taffy layout, Metal GPU rendering) 
 - `web/` — Zero-bundler static HTML/CSS/JS frontend for the WASM WebUSB explorer
 - `packaging/macos/` — `Info.plist`, app icon, and `.app` bundle builder script
 - `.github/workflows/pages.yml` — Automated GitHub Pages WASM build and deploy workflow
+- `.github/workflows/release.yml` — Automated macOS `.dmg` / `.zip` GitHub Release build on version bump or `v*` tag
 
 ## Quick Start
+
+### Download Prebuilt macOS App (GitHub Releases)
+
+Grab the latest prebuilt Apple Silicon `.dmg` or `.zip` from [GitHub Releases](https://github.com/VorticonCmdr/rustyMTP/releases/latest), drag `rustyMTP.app` to `/Applications`, and clear macOS quarantine on first launch (ad-hoc signed):
+
+```bash
+xattr -dr com.apple.quarantine /Applications/rustyMTP.app
+```
+
+> **Automated Releases:** Bumping `version` under `[workspace.package]` in [Cargo.toml](Cargo.toml) on `main` (or pushing a `v*` tag) automatically builds, signs, packages, and publishes a new macOS release via [release.yml](.github/workflows/release.yml).
 
 ### 1. Run the Native Desktop App
 
@@ -39,6 +52,9 @@ cargo run -p rusty-mtp-app
 
 # Or launch with the built-in mock Android device (no hardware needed):
 cargo run -p rusty-mtp-app -- --mock
+
+# Mock mode in Device-Only view (hides local Mac panes/places):
+cargo run -p rusty-mtp-app -- --mock --device-only
 ```
 
 ### 2. Build & Install the macOS `.app` Bundle
