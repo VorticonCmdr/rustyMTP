@@ -442,6 +442,42 @@ fn transfer_cancel_and_id(req: &TransferRequest) -> (u64, &CancelToken) {
     }
 }
 
+fn emit_transfer_cancelled(job_id: u64, event_tx: &Sender<WorkerEvent>) {
+    let _ = event_tx.send(WorkerEvent::TransferFinished {
+        job_id,
+        status: TransferStatus::Cancelled,
+        refresh_local: false,
+        refresh_device: false,
+    });
+}
+
+fn cancel_all_pending_transfers(
+    pending: &mut VecDeque<TransferRequest>,
+    event_tx: &Sender<WorkerEvent>,
+) {
+    while let Some(req) = pending.pop_front() {
+        let (job_id, _) = transfer_cancel_and_id(&req);
+        emit_transfer_cancelled(job_id, event_tx);
+    }
+}
+
+fn purge_cancelled_transfers(
+    pending: &mut VecDeque<TransferRequest>,
+    event_tx: &Sender<WorkerEvent>,
+) {
+    let total = pending.len();
+    for _ in 0..total {
+        if let Some(req) = pending.pop_front() {
+            let (job_id, cancel) = transfer_cancel_and_id(&req);
+            if cancel.is_cancelled() {
+                emit_transfer_cancelled(job_id, event_tx);
+            } else {
+                pending.push_back(req);
+            }
+        }
+    }
+}
+
 fn worker_loop(
     cmd_rx: Receiver<WorkerCommand>,
     event_tx: Sender<WorkerEvent>,
@@ -470,15 +506,7 @@ fn worker_loop(
                 WorkerCommand::Shutdown => break 'main_loop,
                 WorkerCommand::Transfer(req) => pending_transfers.push_back(req),
                 WorkerCommand::Disconnect => {
-                    while let Some(req) = pending_transfers.pop_front() {
-                        let (job_id, _) = transfer_cancel_and_id(&req);
-                        let _ = event_tx.send(WorkerEvent::TransferFinished {
-                            job_id,
-                            status: TransferStatus::Cancelled,
-                            refresh_local: false,
-                            refresh_device: false,
-                        });
-                    }
+                    cancel_all_pending_transfers(&mut pending_transfers, &event_tx);
                     run_cmd_safely(WorkerCommand::Disconnect, &mut session, &event_tx);
                 }
                 other => run_cmd_safely(other, &mut session, &event_tx),
@@ -486,23 +514,17 @@ fn worker_loop(
         }
 
         if queue_paused.load(Ordering::Relaxed) {
-            while let Some(front) = pending_transfers.front() {
-                let (job_id, cancel) = transfer_cancel_and_id(front);
-                if cancel.is_cancelled() {
-                    pending_transfers.pop_front();
-                    let _ = event_tx.send(WorkerEvent::TransferFinished {
-                        job_id,
-                        status: TransferStatus::Cancelled,
-                        refresh_local: false,
-                        refresh_device: false,
-                    });
-                } else {
-                    break;
-                }
+            purge_cancelled_transfers(&mut pending_transfers, &event_tx);
+            if pending_transfers.is_empty() {
+                continue;
             }
             match cmd_rx.recv_timeout(Duration::from_millis(60)) {
                 Ok(WorkerCommand::Shutdown) => break 'main_loop,
                 Ok(WorkerCommand::Transfer(req)) => pending_transfers.push_back(req),
+                Ok(WorkerCommand::Disconnect) => {
+                    cancel_all_pending_transfers(&mut pending_transfers, &event_tx);
+                    run_cmd_safely(WorkerCommand::Disconnect, &mut session, &event_tx);
+                }
                 Ok(other) => run_cmd_safely(other, &mut session, &event_tx),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break 'main_loop,
@@ -935,7 +957,10 @@ impl ProgressTracker {
 }
 
 fn compute_local_size(path: &Path) -> std::io::Result<u64> {
-    let meta = fs::metadata(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(0);
+    }
     if meta.is_file() {
         return Ok(meta.len());
     }
@@ -1127,8 +1152,11 @@ fn upload_recursive(
         .and_then(|s| s.to_str())
         .ok_or_else(|| MtpError::InvalidArgument("invalid local file name".into()))?;
 
-    let meta = fs::metadata(local_path)
+    let meta = fs::symlink_metadata(local_path)
         .map_err(|e| MtpError::Transport(format!("stat '{}': {e}", local_path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Ok(true);
+    }
     let file_size = meta.len();
 
     let resolved = resolve_remote_conflict(
@@ -1909,6 +1937,82 @@ mod tests {
                 }
             )
         });
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn paused_queue_purges_non_front_cancel_and_cancels_all_on_disconnect() {
+        let temp_root =
+            std::env::temp_dir().join(format!("rustymtp_pause_disconnect_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_root);
+        fs::create_dir_all(&temp_root).unwrap();
+        let f1 = temp_root.join("a.txt");
+        let f2 = temp_root.join("b.txt");
+        fs::write(&f1, b"first").unwrap();
+        fs::write(&f2, b"second").unwrap();
+
+        #[cfg(unix)]
+        {
+            let loop_link = temp_root.join("self_loop");
+            std::os::unix::fs::symlink(&temp_root, &loop_link).unwrap();
+            assert_eq!(compute_local_size(&temp_root).unwrap(), 11);
+        }
+
+        let worker = MtpWorkerHandle::spawn();
+        worker.send(WorkerCommand::ConnectMock);
+        let events = wait_until(&worker, |e| matches!(e, WorkerEvent::Connected { .. }));
+        let storage_id = events
+            .iter()
+            .find_map(|e| match e {
+                WorkerEvent::Connected { storages, .. } => storages.first().map(|s| s.storage_id),
+                _ => None,
+            })
+            .unwrap();
+
+        worker.set_queue_paused(true);
+        let cancel2 = CancelToken::new();
+        worker.send(WorkerCommand::Transfer(TransferRequest::Upload {
+            job_id: 301,
+            local_path: f1,
+            target_storage_id: storage_id,
+            target_parent: None,
+            conflict_policy: ConflictPolicy::Overwrite,
+            cancel: CancelToken::new(),
+        }));
+        worker.send(WorkerCommand::Transfer(TransferRequest::Upload {
+            job_id: 302,
+            local_path: f2,
+            target_storage_id: storage_id,
+            target_parent: None,
+            conflict_policy: ConflictPolicy::Overwrite,
+            cancel: cancel2.clone(),
+        }));
+
+        // Cancel non-front job 302 while queue is paused.
+        cancel2.cancel();
+        wait_until(&worker, |e| {
+            matches!(
+                e,
+                WorkerEvent::TransferFinished {
+                    job_id: 302,
+                    status: TransferStatus::Cancelled,
+                    ..
+                }
+            )
+        });
+
+        // Disconnecting while paused must cancel job 301 immediately too.
+        worker.send(WorkerCommand::Disconnect);
+        let evs = wait_until(&worker, |e| matches!(e, WorkerEvent::Disconnected));
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            WorkerEvent::TransferFinished {
+                job_id: 301,
+                status: TransferStatus::Cancelled,
+                ..
+            }
+        )));
 
         let _ = fs::remove_dir_all(&temp_root);
     }

@@ -589,12 +589,14 @@ async function disconnect() {
 }
 
 async function selectStorage(storageId) {
+  if (!state.connected || state.busy) return;
   state.storageId = storageId;
   await navigateToPath([], true);
   renderStorages();
 }
 
 async function navigateToPath(newPath, recordHistory) {
+  if (!state.connected || state.busy) return;
   state.path = newPath.map((p) => ({ ...p }));
   state.selectedHandle = null;
   if (recordHistory) {
@@ -608,7 +610,7 @@ async function navigateToPath(newPath, recordHistory) {
 }
 
 async function goBack() {
-  if (state.historyIdx <= 0) return;
+  if (!state.connected || state.busy || state.historyIdx <= 0) return;
   state.historyIdx -= 1;
   const target = state.history[state.historyIdx];
   state.storageId = target.storageId;
@@ -617,11 +619,11 @@ async function goBack() {
 }
 
 async function goUp() {
-  if (!state.path.length) return;
+  if (!state.connected || state.busy || !state.path.length) return;
   await navigateToPath(state.path.slice(0, -1), true);
 }
 
-async function refreshCurrentDir() {
+async function refreshDirInternal() {
   if (!state.connected || state.storageId == null) return;
   clearError();
   setStatus('Listing directory…');
@@ -635,8 +637,20 @@ async function refreshCurrentDir() {
   }
 }
 
+async function refreshCurrentDir() {
+  if (!state.connected || state.storageId == null || state.busy) return;
+  state.busy = true;
+  updateToolbarControls();
+  try {
+    await refreshDirInternal();
+  } finally {
+    state.busy = false;
+    updateToolbarControls();
+  }
+}
+
 async function navigatePlace(placePath) {
-  if (!state.connected || state.storageId == null) return;
+  if (!state.connected || state.storageId == null || state.busy) return;
   if (!placePath) {
     await navigateToPath([], true);
     return;
@@ -644,6 +658,8 @@ async function navigatePlace(placePath) {
   const parts = placePath.split('/').filter(Boolean);
   let parent = null;
   const built = [];
+  state.busy = true;
+  updateToolbarControls();
   try {
     for (const part of parts) {
       const json = await state.client.list_dir(state.storageId, parent);
@@ -658,9 +674,18 @@ async function navigatePlace(placePath) {
       built.push({ handle: found.handle, name: found.name });
       parent = found.handle;
     }
-    await navigateToPath(built, true);
+    state.path = built;
+    state.selectedHandle = null;
+    state.history = state.history.slice(0, state.historyIdx + 1);
+    state.history.push({ storageId: state.storageId, path: state.path.map((p) => ({ ...p })) });
+    state.historyIdx = state.history.length - 1;
+    renderBreadcrumbs();
+    await refreshDirInternal();
   } catch (err) {
     showError(err);
+  } finally {
+    state.busy = false;
+    updateToolbarControls();
   }
 }
 
@@ -676,6 +701,7 @@ function hideTransfer() {
 }
 
 async function openEntry(entry) {
+  if (!state.connected || state.busy) return;
   if (entry.isFolder) {
     await navigateToPath([...state.path, { handle: entry.handle, name: entry.name }], true);
   } else {
@@ -762,11 +788,11 @@ async function uploadFiles(fileList) {
       );
       uploadedCount += 1;
     }
-    await refreshCurrentDir();
+    await refreshDirInternal();
     setStatus(`Uploaded ${uploadedCount} file(s)`);
   } catch (err) {
     showError(err);
-    if (uploadedCount > 0) await refreshCurrentDir();
+    if (uploadedCount > 0) await refreshDirInternal();
   } finally {
     hideTransfer();
     state.busy = false;
@@ -775,36 +801,54 @@ async function uploadFiles(fileList) {
 }
 
 async function createFolderPrompt() {
-  if (!state.connected || state.storageId == null) return;
+  if (!state.connected || state.storageId == null || state.busy) return;
   const name = await askPrompt('New Folder Name', 'New Folder');
-  if (!name || !name.trim()) return;
+  if (!name || !name.trim() || state.busy) return;
+  state.busy = true;
+  updateToolbarControls();
   try {
     await state.client.create_folder(state.storageId, currentParentHandle(), name.trim());
-    await refreshCurrentDir();
+    await refreshDirInternal();
   } catch (err) {
     showError(err);
+  } finally {
+    state.busy = false;
+    updateToolbarControls();
   }
 }
 
 async function renameEntry(entry) {
+  if (!state.connected || state.busy) return;
   const next = await askPrompt(`Rename "${entry.name}"`, entry.name);
-  if (!next || !next.trim() || next.trim() === entry.name) return;
+  if (!next || !next.trim() || next.trim() === entry.name || state.busy) return;
+  state.busy = true;
+  updateToolbarControls();
   try {
     await state.client.rename(entry.handle, next.trim());
-    await refreshCurrentDir();
+    await refreshDirInternal();
   } catch (err) {
     showError(err);
+  } finally {
+    state.busy = false;
+    updateToolbarControls();
   }
 }
 
 async function deleteEntry(entry) {
+  if (!state.connected || state.busy) return;
   if (!window.confirm(`Delete "${entry.name}" from the device?`)) return;
+  if (state.busy) return;
+  state.busy = true;
+  updateToolbarControls();
   try {
     await state.client.delete(entry.handle);
     if (state.selectedHandle === entry.handle) state.selectedHandle = null;
-    await refreshCurrentDir();
+    await refreshDirInternal();
   } catch (err) {
     showError(err);
+  } finally {
+    state.busy = false;
+    updateToolbarControls();
   }
 }
 

@@ -4,6 +4,7 @@ mod fs_source;
 mod theme;
 mod transfer;
 mod ui;
+mod updater;
 mod worker;
 
 use gpui::{
@@ -13,11 +14,12 @@ use gpui::{
 
 use crate::config::AppConfig;
 use crate::ui::app::{
-    CloseWindowAction, CopyAction, CutAction, DeleteAction, FilterAction, HideApp, HideOtherApps,
-    MinimizeWindowAction, NewFolderAction, PasteAction, QuitApp, RefreshAction, RenameAction,
-    ResetScaleAction, RustyMtpApp, SelectAllAction, SyncSelectedAction, ToggleAppearanceAction,
-    ToggleHiddenAction, ToggleSidebarAction, ToggleThemeAction, ToggleTransfersAction,
-    TransferSelectedAction, ZoomInAction, ZoomOutAction,
+    CheckForUpdatesAction, CloseWindowAction, CopyAction, CutAction, DeleteAction, FilterAction,
+    HideApp, HideOtherApps, MinimizeWindowAction, NewFolderAction, PasteAction, QuitApp,
+    RefreshAction, RenameAction, ResetScaleAction, RustyMtpApp, SelectAllAction,
+    SyncSelectedAction, ToggleAppearanceAction, ToggleHiddenAction, ToggleSidebarAction,
+    ToggleThemeAction, ToggleTransfersAction, TransferSelectedAction, ZoomInAction,
+    ZoomOutAction,
 };
 
 fn main() {
@@ -65,7 +67,8 @@ fn main() {
             Menu {
                 name: "rustyMTP".into(),
                 items: vec![
-                    MenuItem::action("Display & Density Settings…", ToggleAppearanceAction),
+                    MenuItem::action("Settings…", ToggleAppearanceAction),
+                    MenuItem::action("Check for Updates…", CheckForUpdatesAction),
                     MenuItem::action("Cycle Theme (Auto/Dark/Light)", ToggleThemeAction),
                     MenuItem::separator(),
                     MenuItem::os_submenu("Services", SystemMenuType::Services),

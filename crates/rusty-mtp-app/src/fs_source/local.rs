@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::UNIX_EPOCH;
 
@@ -60,12 +60,25 @@ pub fn list_local_dir(dir: &Path) -> Result<Vec<FileEntry>, String> {
     Ok(entries)
 }
 
+fn validate_local_entry_name(name: &str) -> Result<&str, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err("Invalid name".to_owned());
+    }
+    let mut components = Path::new(trimmed).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(trimmed),
+        _ => Err("Invalid name".to_owned()),
+    }
+}
+
 /// Create a subfolder inside `parent`.
 pub fn create_local_folder(parent: &Path, name: &str) -> Result<PathBuf, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() || trimmed.contains('/') {
-        return Err("Invalid folder name".to_owned());
-    }
+    let trimmed = validate_local_entry_name(name)?;
     let target = parent.join(trimmed);
     fs::create_dir(&target).map_err(|e| format!("Create folder failed: {e}"))?;
     Ok(target)
@@ -73,10 +86,7 @@ pub fn create_local_folder(parent: &Path, name: &str) -> Result<PathBuf, String>
 
 /// Rename a local file or folder in place.
 pub fn rename_local_entry(path: &Path, new_name: &str) -> Result<PathBuf, String> {
-    let trimmed = new_name.trim();
-    if trimmed.is_empty() || trimmed.contains('/') {
-        return Err("Invalid name".to_owned());
-    }
+    let trimmed = validate_local_entry_name(new_name)?;
     let Some(parent) = path.parent() else {
         return Err("Cannot rename root directory".to_owned());
     };
@@ -149,6 +159,11 @@ mod tests {
         let sub = create_local_folder(&root, "Album").unwrap();
         let file = root.join("hello.txt");
         fs::write(&file, b"world").unwrap();
+
+        for bad in ["", "  ", ".", "..", "a/b", "a\\b"] {
+            assert!(create_local_folder(&root, bad).is_err());
+            assert!(rename_local_entry(&file, bad).is_err());
+        }
 
         let listed = list_local_dir(&root).unwrap();
         assert_eq!(listed.len(), 2);

@@ -4021,7 +4021,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty-mtp"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "futures-core",
  "nusb",
@@ -4030,7 +4030,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-mtp-app"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "gpui",
@@ -4038,12 +4038,13 @@ dependencies = [
  "pollster",
  "rusty-mtp",
  "serde",
+ "serde_json",
  "toml 0.8.23",
 ]
 
 [[package]]
 name = "rusty-mtp-web"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",

@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use gpui::{
@@ -26,8 +27,9 @@ use crate::ui::icons::render_file_icon;
 use crate::ui::pane::{DeviceCrumb, FilePaneState, InlinePrompt, PaneSide};
 use crate::ui::sidebar::render_sidebar;
 use crate::ui::text_input::{TextInputState, TextKeyAction, render_text_input};
-use crate::ui::toolbar::{render_appearance_popover, render_toolbar};
+use crate::ui::toolbar::{render_settings_popover, render_toolbar};
 use crate::ui::transfer_drawer::render_transfer_drawer;
+use crate::updater::{CURRENT_VERSION, UpdateStatus, check_latest_release_async, open_release_url};
 use crate::worker::{DiscoveredDevice, MtpWorkerHandle, WorkerCommand, WorkerEvent};
 
 actions!(
@@ -54,6 +56,7 @@ actions!(
         ToggleTransfersAction,
         ToggleAppearanceAction,
         ToggleThemeAction,
+        CheckForUpdatesAction,
         ZoomInAction,
         ZoomOutAction,
         ResetScaleAction,
@@ -118,7 +121,8 @@ fn compute_grid_columns(cfg: &AppConfig, viewport: gpui::Size<Pixels>) -> usize 
 
 #[cfg(target_os = "macos")]
 fn trigger_batch_notification(summary: String) {
-    let escaped = summary.replace('\\', "\\\\").replace('"', "\\\"");
+    let sanitized = summary.replace(['\r', '\n'], " ");
+    let escaped = sanitized.replace('\\', "\\\\").replace('"', "\\\"");
     let script = format!("display notification \"{escaped}\" with title \"rustyMTP\"");
     std::thread::spawn(move || {
         let _ = std::process::Command::new("osascript")
@@ -178,6 +182,11 @@ pub struct RustyMtpApp {
     pub dragging_split: bool,
     pub dragging_col: Option<ColumnDrag>,
     pub status_message: Option<String>,
+
+    pub update_status: UpdateStatus,
+    update_rx: Option<mpsc::Receiver<UpdateStatus>>,
+    update_banner_dismissed: bool,
+    update_check_manual: bool,
 }
 
 impl Drop for RustyMtpApp {
@@ -281,15 +290,56 @@ impl RustyMtpApp {
             } else {
                 "Scanning for USB MTP devices...".into()
             }),
+            update_status: UpdateStatus::Idle,
+            update_rx: None,
+            update_banner_dismissed: false,
+            update_check_manual: false,
         };
 
         app.load_local_dir(false);
+        if !device_only && app.config.check_updates_on_startup {
+            app.start_update_check(false);
+        }
         app
     }
 
     fn drain_worker_events(&mut self, cx: &mut Context<Self>) {
+        let mut updated_release = false;
+        if let Some(rx) = self.update_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(status) => {
+                    self.update_rx = None;
+                    if matches!(status, UpdateStatus::Available { .. }) {
+                        self.update_banner_dismissed = false;
+                    }
+                    if self.update_check_manual {
+                        self.status_message = Some(match &status {
+                            UpdateStatus::Available { latest, .. } => {
+                                format!("Update available: rustyMTP {latest}")
+                            }
+                            UpdateStatus::UpToDate { latest } => {
+                                format!("rustyMTP is up to date ({latest})")
+                            }
+                            UpdateStatus::Failed(err) => format!("Update check failed: {err}"),
+                            _ => format!("rustyMTP v{CURRENT_VERSION}"),
+                        });
+                    }
+                    self.update_status = status;
+                    self.update_check_manual = false;
+                    updated_release = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.update_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         let events = self.worker.try_recv_all();
         if events.is_empty() {
+            if updated_release {
+                cx.notify();
+            }
             return;
         }
         for ev in events {
@@ -299,7 +349,11 @@ impl RustyMtpApp {
                     self.discovered_devices = devices;
                     if self.connected_device_label.is_none() && self.connection_error.is_none() {
                         self.status_message = Some(if count == 0 {
-                            "No USB MTP devices detected — plug in Android (File Transfer) or use Mock".into()
+                            if self.config.show_mock_device {
+                                "No USB MTP devices detected — plug in Android (File Transfer) or use Mock".into()
+                            } else {
+                                "No USB MTP devices detected — plug in Android (File Transfer mode)".into()
+                            }
                         } else {
                             format!("Found {count} MTP device(s)")
                         });
@@ -480,13 +534,27 @@ impl RustyMtpApp {
                     refresh_local,
                     refresh_device,
                 } => {
-                    if let Some(job) = self.transfers.iter_mut().find(|j| j.id == job_id) {
+                    let upload_target = if let Some(job) = self.transfers.iter_mut().find(|j| j.id == job_id)
+                    {
                         job.status = status.clone();
-                    }
+                        match job.retry_template.as_ref() {
+                            Some(TransferRequest::Upload {
+                                target_storage_id,
+                                target_parent,
+                                ..
+                            }) => Some((*target_storage_id, *target_parent)),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
                     if refresh_local {
                         self.load_local_dir(false);
                     }
                     if refresh_device {
+                        if let Some((sid, parent)) = upload_target {
+                            self.dir_cache.invalidate(sid, parent);
+                        }
                         if let Some(sid) = self.device_pane.active_storage_id {
                             self.dir_cache
                                 .invalidate(sid, self.device_pane.current_device_parent());
@@ -878,7 +946,22 @@ impl RustyMtpApp {
         };
 
         let device_parent = target_device_override.unwrap_or_else(|| self.device_pane.current_device_parent());
-        let device_dest_label = self.device_pane.path_string();
+        let mut device_dest_label = self.device_pane.path_string();
+        if let Some(Some(override_handle)) = target_device_override {
+            if let Some(folder) = self
+                .device_pane
+                .raw_entries
+                .iter()
+                .find(|e| e.handle == Some(override_handle))
+            {
+                let sep = if device_dest_label.ends_with('/') {
+                    ""
+                } else {
+                    "/"
+                };
+                device_dest_label = format!("{device_dest_label}{sep}{}", folder.name);
+            }
+        }
         let local_dest_dir = target_local_override.unwrap_or_else(|| self.local_pane.local_path.clone());
         let local_dest_label = local_dest_dir.to_string_lossy().into_owned();
 
@@ -1136,6 +1219,39 @@ impl RustyMtpApp {
         };
         self.save_config();
         cx.notify();
+    }
+
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+        self.config.theme = mode;
+        self.save_config();
+        cx.notify();
+    }
+
+    pub fn toggle_show_mock_device(&mut self, cx: &mut Context<Self>) {
+        self.config.show_mock_device = !self.config.show_mock_device;
+        self.save_config();
+        cx.notify();
+    }
+
+    pub fn toggle_check_updates_on_startup(&mut self, cx: &mut Context<Self>) {
+        self.config.check_updates_on_startup = !self.config.check_updates_on_startup;
+        self.save_config();
+        cx.notify();
+    }
+
+    pub fn start_update_check(&mut self, manual: bool) {
+        if matches!(self.update_status, UpdateStatus::Checking) {
+            return;
+        }
+        self.update_status = UpdateStatus::Checking;
+        self.update_check_manual = manual;
+        self.update_rx = Some(check_latest_release_async());
+    }
+
+    pub fn open_available_update(&self) {
+        if let UpdateStatus::Available { url, .. } = &self.update_status {
+            open_release_url(url);
+        }
     }
 
     pub fn apply_density_preset(&mut self, preset: DensityPreset, cx: &mut Context<Self>) {
@@ -2018,18 +2134,20 @@ impl RustyMtpApp {
                                     cx.notify();
                                 })),
                         )
-                        .child(
-                            small_action_btn(
-                                "connect-mock-btn".into(),
-                                "Mock",
-                                !self.is_mock_mode,
-                                theme,
+                        .when(self.config.show_mock_device, |el| {
+                            el.child(
+                                small_action_btn(
+                                    "connect-mock-btn".into(),
+                                    "Mock",
+                                    !self.is_mock_mode,
+                                    theme,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.worker.send(WorkerCommand::ConnectMock);
+                                    cx.notify();
+                                })),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.worker.send(WorkerCommand::ConnectMock);
-                                cx.notify();
-                            })),
-                        )
+                        })
                         .children(self.discovered_devices.iter().map(|dev| {
                             let idx = dev.index;
                             let label = dev.label.clone();
@@ -2908,7 +3026,11 @@ impl RustyMtpApp {
                     div()
                         .text_size(px(11.5))
                         .text_color(theme.text_muted)
-                        .child("Plug in your Android device in File Transfer (MTP) mode, or test with the Mock device."),
+                        .child(if self.config.show_mock_device {
+                            "Plug in your Android device in File Transfer (MTP) mode, or test with the Mock device."
+                        } else {
+                            "Plug in your Android device in File Transfer (MTP) mode."
+                        }),
                 )
                 .child(
                     div()
@@ -2933,23 +3055,25 @@ impl RustyMtpApp {
                                 }))
                                 .child("Scan USB Devices"),
                         )
-                        .child(
-                            div()
-                                .id("empty-open-mock")
-                                .px_3()
-                                .py_1p5()
-                                .rounded(px(5.0))
-                                .bg(theme.bg_badge)
-                                .text_color(theme.text_primary)
-                                .text_size(px(12.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.bg_row_hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.worker.send(WorkerCommand::ConnectMock);
-                                    cx.notify();
-                                }))
-                                .child("Use Mock Device"),
-                        ),
+                        .when(self.config.show_mock_device, |el| {
+                            el.child(
+                                div()
+                                    .id("empty-open-mock")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded(px(5.0))
+                                    .bg(theme.bg_badge)
+                                    .text_color(theme.text_primary)
+                                    .text_size(px(12.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.bg_row_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.worker.send(WorkerCommand::ConnectMock);
+                                        cx.notify();
+                                    }))
+                                    .child("Use Mock Device"),
+                            )
+                        }),
                 )
                 .into_any_element();
         }
@@ -3727,6 +3851,13 @@ impl Render for RustyMtpApp {
             .on_action(cx.listener(|this, _: &ToggleThemeAction, _, cx| {
                 this.toggle_theme(cx);
             }))
+            .on_action(cx.listener(|this, _: &CheckForUpdatesAction, _, cx| {
+                this.column_menu_pos = None;
+                this.context_menu = None;
+                this.appearance_open = true;
+                this.start_update_check(true);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ZoomInAction, _, cx| {
                 this.config.zoom_in();
                 this.save_config();
@@ -3789,6 +3920,75 @@ impl Render for RustyMtpApp {
                 }),
             )
             .child(render_toolbar(self, &theme, cx))
+            .when_some(
+                match &self.update_status {
+                    UpdateStatus::Available { latest, .. } if !self.update_banner_dismissed => {
+                        Some(latest.clone())
+                    }
+                    _ => None,
+                },
+                |el, latest| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .px_3()
+                            .py_1()
+                            .bg(theme.bg_pane_header)
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_primary)
+                                    .child(format!(
+                                        "Update available: rustyMTP {latest} (current: v{CURRENT_VERSION})"
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .id("banner-download-update")
+                                            .px_2()
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(theme.accent)
+                                            .text_color(theme.accent_text)
+                                            .text_size(px(11.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.accent_hover))
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.open_available_update();
+                                            }))
+                                            .child("Download ↗"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("banner-dismiss-update")
+                                            .px_1p5()
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.bg_row_hover))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_banner_dismissed = true;
+                                                cx.notify();
+                                            }))
+                                            .child("✕"),
+                                    ),
+                            ),
+                    )
+                },
+            )
             .child(
                 div()
                     .flex_1()
@@ -3814,12 +4014,13 @@ impl Render for RustyMtpApp {
             })
             .child(self.render_status_bar(&theme, cx))
             .when(self.appearance_open, |el| {
+                let max_h = (f32::from(viewport.height) - 56.0).max(260.0);
                 el.child(
                     div()
                         .absolute()
                         .top(px(40.0))
                         .right(px(10.0))
-                        .child(render_appearance_popover(&self.config, &theme, cx)),
+                        .child(render_settings_popover(self, max_h, &theme, cx)),
                 )
             })
             .when_some(self.column_menu_pos, |el, pos| {

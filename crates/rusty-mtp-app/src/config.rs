@@ -181,6 +181,8 @@ pub struct AppConfig {
     pub swapped: bool,
     pub conflict_policy: ConflictPolicy,
     pub show_sidebar: bool,
+    pub show_mock_device: bool,
+    pub check_updates_on_startup: bool,
     pub window_width: f32,
     pub window_height: f32,
     pub last_local_path: Option<String>,
@@ -210,6 +212,8 @@ impl Default for AppConfig {
             swapped: false,
             conflict_policy: ConflictPolicy::Rename,
             show_sidebar: true,
+            show_mock_device: false,
+            check_updates_on_startup: true,
             window_width: 1220.0,
             window_height: 780.0,
             last_local_path: None,
@@ -336,6 +340,8 @@ mod tests {
         assert_eq!(cfg.font_size, 12.5);
         assert_eq!(cfg.list_icon_size, 14.0);
         assert_eq!(cfg.row_height(), 26.0);
+        assert!(!cfg.show_mock_device);
+        assert!(cfg.check_updates_on_startup);
 
         cfg.apply_preset(DensityPreset::UltraCompact);
         assert_eq!(cfg.font_size, 11.0);
@@ -354,6 +360,8 @@ mod tests {
             list_icon_size: 2.0,
             grid_icon_size: 400.0,
             split_ratio: 0.05,
+            show_mock_device: true,
+            check_updates_on_startup: false,
             ..Default::default()
         };
         cfg.clamp();

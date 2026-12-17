@@ -1,11 +1,12 @@
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, px,
+    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
-use crate::config::{AppConfig, DensityPreset, PaneLayout, ThemeMode, ViewMode};
+use crate::config::{DensityPreset, PaneLayout, ThemeMode, ViewMode};
 use crate::theme::ThemeColors;
 use crate::ui::app::RustyMtpApp;
+use crate::updater::{CURRENT_VERSION, UpdateStatus};
 
 fn pill_button(
     id: &'static str,
@@ -38,6 +39,53 @@ fn pill_button(
         .child(label.to_owned())
 }
 
+fn render_checkbox_row<F>(
+    id: &'static str,
+    label: &str,
+    checked: bool,
+    theme: &ThemeColors,
+    cx: &mut Context<RustyMtpApp>,
+    on_toggle: F,
+) -> gpui::Stateful<gpui::Div>
+where
+    F: Fn(&mut RustyMtpApp, &mut Context<RustyMtpApp>) + 'static,
+{
+    div()
+        .id(id)
+        .px_1p5()
+        .py(px(4.0))
+        .rounded(px(5.0))
+        .flex()
+        .items_center()
+        .gap_2()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.bg_row_hover))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            on_toggle(this, cx);
+        }))
+        .child(
+            div()
+                .w(px(15.0))
+                .h(px(15.0))
+                .rounded(px(4.0))
+                .border_1()
+                .border_color(if checked { theme.accent } else { theme.border_focus })
+                .bg(if checked { theme.accent } else { theme.bg_input })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.0))
+                .text_color(theme.accent_text)
+                .child(if checked { "✓" } else { "" }),
+        )
+        .child(
+            div()
+                .text_size(px(11.5))
+                .text_color(theme.text_primary)
+                .child(label.to_owned()),
+        )
+}
+
 /// Render the compact top toolbar (~36px).
 pub fn render_toolbar(
     app: &RustyMtpApp,
@@ -45,15 +93,6 @@ pub fn render_toolbar(
     cx: &mut Context<RustyMtpApp>,
 ) -> AnyElement {
     let cfg = &app.config;
-    let scale_label = format!(
-        "{} · {:.1}px / {:.0}px",
-        cfg.density.label(),
-        cfg.font_size,
-        match cfg.view_mode {
-            ViewMode::List => cfg.list_icon_size,
-            ViewMode::Grid => cfg.grid_icon_size,
-        }
-    );
 
     let active_transfers = app
         .transfers
@@ -66,6 +105,13 @@ pub fn render_toolbar(
         format!("Transfers ({})", app.transfers.len())
     } else {
         "Transfers".to_owned()
+    };
+
+    let has_update = matches!(app.update_status, UpdateStatus::Available { .. });
+    let settings_label = if has_update {
+        "⚙ Settings •"
+    } else {
+        "⚙ Settings"
     };
 
     div()
@@ -147,7 +193,7 @@ pub fn render_toolbar(
                 ),
         )
         .child(
-            // Right group: view mode, hidden, refresh, transfers, appearance popover, theme
+            // Right group: view mode, hidden, refresh, transfers, unified settings button
             div()
                 .flex()
                 .items_center()
@@ -202,9 +248,9 @@ pub fn render_toolbar(
                 )
                 .child(
                     pill_button(
-                        "appearance-popover-btn",
-                        &scale_label,
-                        app.appearance_open,
+                        "settings-popover-btn",
+                        settings_label,
+                        app.appearance_open || has_update,
                         theme,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -213,35 +259,47 @@ pub fn render_toolbar(
                         this.appearance_open = !this.appearance_open;
                         cx.notify();
                     })),
-                )
-                .child(
-                    pill_button(
-                        "toggle-theme",
-                        match cfg.theme {
-                            ThemeMode::System => "◐ Auto",
-                            ThemeMode::Dark => "☀ Light",
-                            ThemeMode::Light => "☾ Dark",
-                        },
-                        false,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.toggle_theme(cx);
-                    })),
                 ),
         )
         .into_any_element()
 }
 
-/// Render the floating Appearance & Density customization popover.
-pub fn render_appearance_popover(
-    cfg: &AppConfig,
+/// Render the unified Settings popover menu (Theme, Display & Density, Columns, Mock Device, Updates).
+pub fn render_settings_popover(
+    app: &RustyMtpApp,
+    max_height: f32,
     theme: &ThemeColors,
     cx: &mut Context<RustyMtpApp>,
 ) -> AnyElement {
+    let cfg = &app.config;
+    let update_is_checking = matches!(app.update_status, UpdateStatus::Checking);
+    let update_available = matches!(app.update_status, UpdateStatus::Available { .. });
+
+    let (update_text, update_color) = match &app.update_status {
+        UpdateStatus::Idle => (format!("Version v{CURRENT_VERSION}"), theme.text_secondary),
+        UpdateStatus::Checking => (
+            format!("v{CURRENT_VERSION} · Checking GitHub…"),
+            theme.text_secondary,
+        ),
+        UpdateStatus::UpToDate { latest } => (
+            format!("v{CURRENT_VERSION} · Up to date ({latest})"),
+            theme.success,
+        ),
+        UpdateStatus::Available { latest, .. } => (
+            format!("New release {latest} available (current v{CURRENT_VERSION})"),
+            theme.accent,
+        ),
+        UpdateStatus::Failed(err) => (
+            format!("v{CURRENT_VERSION} · Check failed: {err}"),
+            theme.danger,
+        ),
+    };
+
     div()
-        .id("appearance-popover")
-        .w(px(336.0))
+        .id("settings-popover")
+        .w(px(364.0))
+        .max_h(px(max_height))
+        .overflow_y_scroll()
         .p_3()
         .rounded(px(8.0))
         .bg(theme.bg_popover)
@@ -261,14 +319,14 @@ pub fn render_appearance_popover(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text_primary)
-                        .child("Display & Density"),
+                        .child("Settings"),
                 )
                 .child(
                     div()
-                        .id("close-appearance")
+                        .id("close-settings")
                         .px_1p5()
                         .py(px(2.0))
                         .rounded(px(4.0))
@@ -283,9 +341,45 @@ pub fn render_appearance_popover(
                         .child("✕"),
                 ),
         )
+        // Theme
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_primary)
+                        .child("Theme"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .children(
+                            [
+                                (ThemeMode::System, "theme-auto", "◐ Auto"),
+                                (ThemeMode::Light, "theme-light", "☀ Light"),
+                                (ThemeMode::Dark, "theme-dark", "☾ Dark"),
+                            ]
+                            .into_iter()
+                            .map(|(mode, id, label)| {
+                                pill_button(id, label, cfg.theme == mode, theme).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_theme_mode(mode, cx);
+                                    }),
+                                )
+                            }),
+                        ),
+                ),
+        )
         // Presets
         .child(
             div()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme.border)
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -293,7 +387,7 @@ pub fn render_appearance_popover(
                     div()
                         .text_size(px(11.0))
                         .text_color(theme.text_secondary)
-                        .child("Density Preset"),
+                        .child("Display & Density"),
                 )
                 .child(
                     div()
@@ -346,21 +440,44 @@ pub fn render_appearance_popover(
             |this, cx| this.adjust_grid_icon_size(-8.0, cx),
             |this, cx| this.adjust_grid_icon_size(8.0, cx),
         ))
-        // Columns
         .child(
             div()
                 .flex()
+                .justify_between()
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(theme.text_muted)
+                        .child("Shortcuts: Cmd +/-/0"),
+                )
+                .child(
+                    pill_button("reset-scale", "Reset Scale", false, theme).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.reset_scale(cx);
+                        },
+                    )),
+                ),
+        )
+        // List Options & Columns
+        .child(
+            div()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme.border)
+                .flex()
                 .flex_col()
-                .gap_1()
+                .gap_1p5()
                 .child(
                     div()
                         .text_size(px(11.0))
                         .text_color(theme.text_secondary)
-                        .child("Visible Columns"),
+                        .child("Columns & List Behavior"),
                 )
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .gap_1p5()
                         .child(
                             pill_button("col-size", "Size", cfg.columns.size, theme).on_click(
@@ -377,43 +494,110 @@ pub fn render_appearance_popover(
                             pill_button("col-kind", "Kind", cfg.columns.kind, theme).on_click(
                                 cx.listener(|this, _, _, cx| this.toggle_col_kind(cx)),
                             ),
+                        )
+                        .child(
+                            pill_button("opt-folders-first", "Folders First", cfg.folders_first, theme)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.toggle_folders_first(cx)),
+                                ),
+                        )
+                        .child(
+                            pill_button("opt-mono", "Tabular Numbers", cfg.mono_numbers, theme)
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.toggle_mono_numbers(cx)),
+                                ),
                         ),
                 ),
         )
-        // Sorting & formatting toggles
+        // Developer & Mock Device
         .child(
             div()
-                .flex()
-                .gap_1p5()
-                .child(
-                    pill_button("opt-folders-first", "Folders First", cfg.folders_first, theme)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_folders_first(cx))),
-                )
-                .child(
-                    pill_button("opt-mono", "Tabular Numbers", cfg.mono_numbers, theme)
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_mono_numbers(cx))),
-                ),
-        )
-        .child(
-            div()
-                .pt_1()
+                .pt_2()
                 .border_t_1()
                 .border_color(theme.border)
                 .flex()
-                .justify_between()
-                .items_center()
+                .flex_col()
+                .gap_1()
                 .child(
                     div()
-                        .text_size(px(10.5))
-                        .text_color(theme.text_muted)
-                        .child("Shortcuts: Cmd +/-/0"),
+                        .text_size(px(11.0))
+                        .text_color(theme.text_secondary)
+                        .child("Developer"),
                 )
+                .child(render_checkbox_row(
+                    "chk-show-mock",
+                    "Show Mock Device option",
+                    cfg.show_mock_device,
+                    theme,
+                    cx,
+                    |this, cx| this.toggle_show_mock_device(cx),
+                )),
+        )
+        // Updates
+        .child(
+            div()
+                .pt_2()
+                .border_t_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_col()
+                .gap_1p5()
                 .child(
-                    pill_button("reset-scale", "Reset Scale", false, theme).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.reset_scale(cx);
-                        },
-                    )),
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_secondary)
+                        .child("Updates"),
+                )
+                .child(render_checkbox_row(
+                    "chk-auto-updates",
+                    "Check for updates on startup",
+                    cfg.check_updates_on_startup,
+                    theme,
+                    cx,
+                    |this, cx| this.toggle_check_updates_on_startup(cx),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(11.0))
+                                .text_color(update_color)
+                                .child(SharedString::from(update_text)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .when(update_available, |el| {
+                                    el.child(
+                                        pill_button("settings-download-update", "Download ↗", true, theme)
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.open_available_update();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    pill_button(
+                                        "settings-check-updates",
+                                        if update_is_checking { "Checking…" } else { "Check Now" },
+                                        false,
+                                        theme,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_update_check(true);
+                                        cx.notify();
+                                    })),
+                                ),
+                        ),
                 ),
         )
         .into_any_element()
