@@ -1,0 +1,18 @@
+[package]
+name = "rusty-mtp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Pure-Rust, zero-C-dependency, WASM-compatible Media Transfer Protocol (MTP/PTP) core"
+
+[features]
+default = ["nusb"]
+nusb = ["dep:nusb"]
+mock = []
+
+[dependencies]
+nusb = { version = "0.2", optional = true }
+
+[dev-dependencies]
+pollster = "0.4"
