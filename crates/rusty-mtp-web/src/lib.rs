@@ -210,6 +210,7 @@ impl ActiveSession {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upload_bytes_with_progress<F>(
         &mut self,
         storage_id: u32,
@@ -390,7 +391,8 @@ impl WebMtpClient {
     /// Gracefully close any active MTP session.
     pub async fn disconnect(&self) -> Result<(), JsValue> {
         self.cancel_active();
-        if let Some(session) = self.session.borrow_mut().take() {
+        let session = self.session.borrow_mut().take();
+        if let Some(session) = session {
             session.close().await.map_err(to_js_err)?;
         }
         Ok(())
@@ -535,7 +537,8 @@ impl WebMtpClient {
 impl WebMtpClient {
     async fn close_existing(&self) {
         self.cancel_active();
-        if let Some(prev) = self.session.borrow_mut().take() {
+        let prev = self.session.borrow_mut().take();
+        if let Some(prev) = prev {
             let _ = prev.close().await;
         }
     }

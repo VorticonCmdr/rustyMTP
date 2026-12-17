@@ -1,5 +1,7 @@
 import init, { WebMtpClient, webusb_supported } from './pkg/rusty_mtp_web.js';
 
+const MAX_BROWSER_RAM_BYTES = 512 * 1024 * 1024;
+
 const STORAGE_KEYS = {
   theme: 'rustymtp.web.theme',
   density: 'rustymtp.web.density',
@@ -683,6 +685,12 @@ async function openEntry(entry) {
 
 async function downloadEntry(entry) {
   if (!state.connected || state.busy) return;
+  if (entry.size > MAX_BROWSER_RAM_BYTES) {
+    showError(
+      `Cannot download "${entry.name}" (${formatBytes(entry.size)}) in the browser: WASM buffers files in memory (512 MB limit). Use the native rustyMTP desktop app for large files.`
+    );
+    return;
+  }
   clearError();
   state.busy = true;
   updateToolbarControls();
@@ -728,6 +736,12 @@ async function uploadFiles(fileList) {
   let uploadedCount = 0;
   try {
     for (const file of files) {
+      if (file.size > MAX_BROWSER_RAM_BYTES) {
+        showError(
+          `Cannot upload "${file.name}" (${formatBytes(file.size)}) in the browser: WASM buffers files in memory (512 MB limit). Use the native rustyMTP desktop app for large files.`
+        );
+        continue;
+      }
       const startedAt = performance.now();
       showTransfer(`Uploading ${file.name}`);
       const buf = new Uint8Array(await file.arrayBuffer());

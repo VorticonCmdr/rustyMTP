@@ -1408,10 +1408,11 @@ impl RustyMtpApp {
                 TextKeyAction::Cancel => {
                     let cfg = self.config.clone();
                     let pane = self.pane_mut(side);
+                    let was_filter = pane.filter_active;
                     pane.filter_active = false;
                     pane.path_edit_active = false;
                     pane.inline_prompt = InlinePrompt::None;
-                    if !pane.filter_input.text.is_empty() {
+                    if was_filter && !pane.filter_input.text.is_empty() {
                         pane.filter_input.clear();
                         pane.recompute_visible(&cfg);
                     }
@@ -1512,15 +1513,13 @@ impl RustyMtpApp {
             "backspace" => self.go_up(side, cx),
             "[" if cmd => self.go_back(side, cx),
             "]" if cmd => self.go_forward(side, cx),
-            "l" if cmd => {
-                if side == PaneSide::Local {
-                    let current = self.local_pane.local_path.to_string_lossy().into_owned();
-                    self.local_pane.path_edit_input.set_text(current);
-                    self.local_pane.path_edit_input.select_all();
-                    self.local_pane.path_edit_active = true;
-                    self.local_pane.filter_active = false;
-                    cx.notify();
-                }
+            "l" if cmd && side == PaneSide::Local => {
+                let current = self.local_pane.local_path.to_string_lossy().into_owned();
+                self.local_pane.path_edit_input.set_text(current);
+                self.local_pane.path_edit_input.select_all();
+                self.local_pane.path_edit_active = true;
+                self.local_pane.filter_active = false;
+                cx.notify();
             }
             _ => {}
         }

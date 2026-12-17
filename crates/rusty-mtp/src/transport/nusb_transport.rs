@@ -5,7 +5,7 @@ use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use std::pin::Pin;
 #[cfg(not(target_arch = "wasm32"))]
-use std::task::Poll;
+use std::task::{Context, Poll, Waker};
 
 #[cfg(not(target_arch = "wasm32"))]
 use futures_core::Stream;
@@ -437,6 +437,35 @@ pub enum MtpHotplugEvent {
     Disconnected,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn map_hotplug_event(event: nusb::hotplug::HotplugEvent) -> MtpHotplugEvent {
+    match event {
+        nusb::hotplug::HotplugEvent::Connected(info) => {
+            let matched_desc = info
+                .interfaces()
+                .find(|iface| {
+                    is_mtp_interface_candidate(
+                        iface.class(),
+                        iface.subclass(),
+                        iface.protocol(),
+                        iface.interface_string(),
+                    )
+                })
+                .map(|iface| MtpDeviceDescriptor {
+                    vendor_id: info.vendor_id(),
+                    product_id: info.product_id(),
+                    manufacturer: info.manufacturer_string().map(str::to_owned),
+                    product: info.product_string().map(str::to_owned),
+                    serial_number: info.serial_number().map(str::to_owned),
+                    interface_number: iface.interface_number(),
+                    alt_setting: 0,
+                });
+            MtpHotplugEvent::Connected(matched_desc)
+        }
+        nusb::hotplug::HotplugEvent::Disconnected(_) => MtpHotplugEvent::Disconnected,
+    }
+}
+
 /// Async watcher for native USB hot-plug events backed by `nusb::watch_devices()`.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct MtpHotplugWatcher {
@@ -451,34 +480,20 @@ impl MtpHotplugWatcher {
         Ok(Self { watch })
     }
 
+    /// Poll for an already-queued USB hot-plug event without waiting.
+    pub fn try_next_event(&mut self) -> Option<MtpHotplugEvent> {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        match Pin::new(&mut self.watch).poll_next(&mut cx) {
+            Poll::Ready(Some(event)) => Some(map_hotplug_event(event)),
+            _ => None,
+        }
+    }
+
     /// Wait for the next USB hot-plug event.
     pub async fn next_event(&mut self) -> Option<MtpHotplugEvent> {
         std::future::poll_fn(|cx| match Pin::new(&mut self.watch).poll_next(cx) {
-            Poll::Ready(Some(nusb::hotplug::HotplugEvent::Connected(info))) => {
-                let matched_desc = info
-                    .interfaces()
-                    .find(|iface| {
-                        is_mtp_interface_candidate(
-                            iface.class(),
-                            iface.subclass(),
-                            iface.protocol(),
-                            iface.interface_string(),
-                        )
-                    })
-                    .map(|iface| MtpDeviceDescriptor {
-                        vendor_id: info.vendor_id(),
-                        product_id: info.product_id(),
-                        manufacturer: info.manufacturer_string().map(str::to_owned),
-                        product: info.product_string().map(str::to_owned),
-                        serial_number: info.serial_number().map(str::to_owned),
-                        interface_number: iface.interface_number(),
-                        alt_setting: 0,
-                    });
-                Poll::Ready(Some(MtpHotplugEvent::Connected(matched_desc)))
-            }
-            Poll::Ready(Some(nusb::hotplug::HotplugEvent::Disconnected(_))) => {
-                Poll::Ready(Some(MtpHotplugEvent::Disconnected))
-            }
+            Poll::Ready(Some(event)) => Poll::Ready(Some(map_hotplug_event(event))),
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         })
@@ -499,7 +514,7 @@ impl MtpTransport for NusbTransport {
         NUSB_BULK_CHUNK_SIZE
     }
 
-    async fn cancel_transaction<'a>(&'a mut self, tx_id: u32) -> Result<()> {
+    async fn cancel_transaction(&mut self, tx_id: u32) -> Result<()> {
         // USB Still Image Capture / MTP class-specific CancelRequest (bRequest = 0x64):
         // wCancellationCode = 0x4001 (Cancel Transaction) + 32-bit TransactionID.
         let mut payload = [0u8; 6];
@@ -597,7 +612,7 @@ impl MtpTransport for NusbTransport {
         Ok(actual_len)
     }
 
-    async fn bulk_in<'a>(&'a mut self, max_len: usize) -> Result<Vec<u8>> {
+    async fn bulk_in(&mut self, max_len: usize) -> Result<Vec<u8>> {
         let mps = self.in_max_packet_size.max(1);
         let req_len = max_len.max(mps).div_ceil(mps) * mps;
         let ep_addr = self.ep_in.endpoint_address();
@@ -629,7 +644,7 @@ impl MtpTransport for NusbTransport {
         }
     }
 
-    async fn interrupt_in<'a>(&'a mut self, max_len: usize) -> Result<Vec<u8>> {
+    async fn interrupt_in(&mut self, max_len: usize) -> Result<Vec<u8>> {
         let Some(ep) = self.ep_interrupt.as_mut() else {
             return Err(MtpError::Unsupported(
                 "device does not expose an interrupt-IN endpoint".into(),
@@ -666,7 +681,7 @@ impl MtpTransport for NusbTransport {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    async fn bulk_in_pipelined<'a>(&'a mut self, remaining_bytes: u64) -> Result<Vec<u8>> {
+    async fn bulk_in_pipelined(&mut self, remaining_bytes: u64) -> Result<Vec<u8>> {
         let mps = self.in_max_packet_size.max(1);
         let chunk_size = (NUSB_BULK_CHUNK_SIZE / mps).max(1) * mps;
         let ep_addr = self.ep_in.endpoint_address();
@@ -724,7 +739,7 @@ impl MtpTransport for NusbTransport {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    async fn bulk_out_submit<'a>(&'a mut self, data: Vec<u8>) -> Result<()> {
+    async fn bulk_out_submit(&mut self, data: Vec<u8>) -> Result<()> {
         let ep_addr = self.ep_out.endpoint_address();
         let timeout = self.timeout;
         while self.ep_out.pending() >= PIPELINE_DEPTH {
@@ -758,7 +773,7 @@ impl MtpTransport for NusbTransport {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    async fn bulk_out_flush<'a>(&'a mut self) -> Result<()> {
+    async fn bulk_out_flush(&mut self) -> Result<()> {
         let ep_addr = self.ep_out.endpoint_address();
         let timeout = self.timeout;
         while self.ep_out.pending() > 0 {

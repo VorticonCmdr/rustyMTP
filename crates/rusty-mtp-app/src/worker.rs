@@ -1,7 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -13,7 +13,7 @@ use pollster::block_on;
 use rusty_mtp::transport::mock::{MockOptions, MockTransport};
 use rusty_mtp::{
     CancelToken, MtpError, MtpHotplugEvent, MtpHotplugWatcher, MtpSession, NusbTransport,
-    ObjectEntry, StorageInfo, list_mtp_devices,
+    ObjectEntry, ObjectFormat, StorageInfo, list_mtp_devices,
 };
 
 use crate::config::ConflictPolicy;
@@ -226,12 +226,20 @@ fn hotplug_watch_loop(cmd_tx: Sender<WorkerCommand>) {
     };
     while let Some(first) = block_on(watcher.next_event()) {
         let mut has_attach = matches!(first, MtpHotplugEvent::Connected(_));
-        // Debounce rapid USB re-enumeration bursts when Android switches modes.
-        thread::sleep(Duration::from_millis(350));
+        // Coalesce rapid USB re-enumeration bursts over a 350ms debounce window.
+        let deadline = Instant::now() + Duration::from_millis(350);
+        while Instant::now() < deadline {
+            while let Some(ev) = watcher.try_next_event() {
+                has_attach |= matches!(ev, MtpHotplugEvent::Connected(_));
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        while let Some(ev) = watcher.try_next_event() {
+            has_attach |= matches!(ev, MtpHotplugEvent::Connected(_));
+        }
         if cmd_tx.send(WorkerCommand::HotplugUpdate { has_attach }).is_err() {
             break;
         }
-        let _ = &mut has_attach;
     }
 }
 
@@ -344,6 +352,7 @@ impl ActiveSession {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn upload_stream_with_modified<F>(
         &mut self,
         storage_id: u32,
@@ -403,41 +412,103 @@ impl ActiveSession {
     }
 }
 
+fn run_cmd_safely(
+    cmd: WorkerCommand,
+    session: &mut ActiveSession,
+    event_tx: &Sender<WorkerEvent>,
+) {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle_worker_command(cmd, session, event_tx);
+    }));
+    if let Err(payload) = res {
+        let panic_msg = if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unexpected worker panic".to_owned()
+        };
+        let _ = event_tx.send(WorkerEvent::ConnectionError {
+            is_interface_busy: false,
+            message: format!("Worker recovered from error: {panic_msg}"),
+        });
+    }
+}
+
+fn transfer_cancel_and_id(req: &TransferRequest) -> (u64, &CancelToken) {
+    match req {
+        TransferRequest::Upload { job_id, cancel, .. } => (*job_id, cancel),
+        TransferRequest::Download { job_id, cancel, .. } => (*job_id, cancel),
+    }
+}
+
 fn worker_loop(
     cmd_rx: Receiver<WorkerCommand>,
     event_tx: Sender<WorkerEvent>,
     queue_paused: Arc<AtomicBool>,
 ) {
     let mut session = ActiveSession::None;
+    let mut pending_transfers: VecDeque<TransferRequest> = VecDeque::new();
 
-    while let Ok(cmd) = cmd_rx.recv() {
-        if matches!(cmd, WorkerCommand::Shutdown) {
-            break;
-        }
-        if let WorkerCommand::Transfer(ref req) = cmd {
-            let cancel = match req {
-                TransferRequest::Upload { cancel, .. } => cancel,
-                TransferRequest::Download { cancel, .. } => cancel,
+    'main_loop: loop {
+        if pending_transfers.is_empty() {
+            let Ok(cmd) = cmd_rx.recv() else {
+                break;
             };
-            while queue_paused.load(Ordering::Relaxed) && !cancel.is_cancelled() {
-                thread::sleep(Duration::from_millis(80));
+            match cmd {
+                WorkerCommand::Shutdown => break,
+                WorkerCommand::Transfer(req) => pending_transfers.push_back(req),
+                other => run_cmd_safely(other, &mut session, &event_tx),
+            }
+            continue;
+        }
+
+        // Always prioritize non-transfer commands (ListDir, RefreshStorages, Disconnect, etc.)
+        // even when the transfer queue is paused.
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                WorkerCommand::Shutdown => break 'main_loop,
+                WorkerCommand::Transfer(req) => pending_transfers.push_back(req),
+                WorkerCommand::Disconnect => {
+                    while let Some(req) = pending_transfers.pop_front() {
+                        let (job_id, _) = transfer_cancel_and_id(&req);
+                        let _ = event_tx.send(WorkerEvent::TransferFinished {
+                            job_id,
+                            status: TransferStatus::Cancelled,
+                            refresh_local: false,
+                            refresh_device: false,
+                        });
+                    }
+                    run_cmd_safely(WorkerCommand::Disconnect, &mut session, &event_tx);
+                }
+                other => run_cmd_safely(other, &mut session, &event_tx),
             }
         }
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            handle_worker_command(cmd, &mut session, &event_tx);
-        }));
-        if let Err(payload) = res {
-            let panic_msg = if let Some(s) = payload.downcast_ref::<&str>() {
-                (*s).to_owned()
-            } else if let Some(s) = payload.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                "unexpected worker panic".to_owned()
-            };
-            let _ = event_tx.send(WorkerEvent::ConnectionError {
-                is_interface_busy: false,
-                message: format!("Worker recovered from error: {panic_msg}"),
-            });
+
+        if queue_paused.load(Ordering::Relaxed) {
+            while let Some(front) = pending_transfers.front() {
+                let (job_id, cancel) = transfer_cancel_and_id(front);
+                if cancel.is_cancelled() {
+                    pending_transfers.pop_front();
+                    let _ = event_tx.send(WorkerEvent::TransferFinished {
+                        job_id,
+                        status: TransferStatus::Cancelled,
+                        refresh_local: false,
+                        refresh_device: false,
+                    });
+                } else {
+                    break;
+                }
+            }
+            match cmd_rx.recv_timeout(Duration::from_millis(60)) {
+                Ok(WorkerCommand::Shutdown) => break 'main_loop,
+                Ok(WorkerCommand::Transfer(req)) => pending_transfers.push_back(req),
+                Ok(other) => run_cmd_safely(other, &mut session, &event_tx),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break 'main_loop,
+            }
+        } else if let Some(req) = pending_transfers.pop_front() {
+            run_cmd_safely(WorkerCommand::Transfer(req), &mut session, &event_tx);
         }
     }
 
@@ -885,6 +956,7 @@ enum RemoteTarget {
     Skip,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_remote_conflict(
     session: &mut ActiveSession,
     storage_id: u32,
@@ -893,30 +965,44 @@ fn resolve_remote_conflict(
     local_is_dir: bool,
     local_size: u64,
     policy: ConflictPolicy,
+    siblings_cache: &mut Option<Vec<ObjectEntry>>,
 ) -> rusty_mtp::Result<RemoteTarget> {
-    let siblings = session.list_dir(storage_id, parent)?;
-    let existing_names: HashSet<String> = siblings.iter().map(|e| e.name.clone()).collect();
-    if let Some(conflict) = siblings.into_iter().find(|e| e.name == desired_name) {
+    if siblings_cache.is_none() {
+        *siblings_cache = Some(session.list_dir(storage_id, parent)?);
+    }
+    let siblings = siblings_cache.as_mut().expect("siblings populated");
+    let conflict = siblings
+        .iter()
+        .position(|e| e.name == desired_name)
+        .map(|idx| (idx, siblings[idx].handle, siblings[idx].is_folder, siblings[idx].size));
+
+    if let Some((idx, conflict_handle, conflict_is_folder, conflict_size)) = conflict {
         match policy {
             ConflictPolicy::Skip => Ok(RemoteTarget::Skip),
             ConflictPolicy::SkipIfSameSize => {
-                if local_is_dir && conflict.is_folder {
-                    Ok(RemoteTarget::ExistingFolder(conflict.handle))
-                } else if !local_is_dir && !conflict.is_folder && conflict.size == local_size {
+                if local_is_dir && conflict_is_folder {
+                    Ok(RemoteTarget::ExistingFolder(conflict_handle))
+                } else if !local_is_dir && !conflict_is_folder && conflict_size == local_size {
                     Ok(RemoteTarget::SkipSameSize)
                 } else {
-                    session.delete(conflict.handle)?;
+                    session.delete(conflict_handle)?;
+                    siblings.remove(idx);
                     Ok(RemoteTarget::Create(desired_name.to_owned()))
                 }
             }
             ConflictPolicy::Overwrite => {
-                session.delete(conflict.handle)?;
+                session.delete(conflict_handle)?;
+                siblings.remove(idx);
                 Ok(RemoteTarget::Create(desired_name.to_owned()))
             }
-            ConflictPolicy::Rename => Ok(RemoteTarget::Create(unique_renamed_name(
-                desired_name,
-                &existing_names,
-            ))),
+            ConflictPolicy::Rename => {
+                let existing_names: HashSet<String> =
+                    siblings.iter().map(|e| e.name.clone()).collect();
+                Ok(RemoteTarget::Create(unique_renamed_name(
+                    desired_name,
+                    &existing_names,
+                )))
+            }
         }
     } else {
         Ok(RemoteTarget::Create(desired_name.to_owned()))
@@ -981,6 +1067,7 @@ fn handle_upload(
     });
     let mut tracker = ProgressTracker::new(job_id, total_bytes);
 
+    let mut root_siblings: Option<Vec<ObjectEntry>> = None;
     let outcome = upload_recursive(
         session,
         local_path,
@@ -990,11 +1077,16 @@ fn handle_upload(
         cancel,
         &mut tracker,
         event_tx,
+        &mut root_siblings,
     );
 
     let status = match outcome {
         Ok(true) => TransferStatus::Skipped {
-            reason: "Already exists".into(),
+            reason: if conflict_policy == ConflictPolicy::SkipIfSameSize {
+                "Same size".into()
+            } else {
+                "Already exists".into()
+            },
         },
         Ok(false) => TransferStatus::Completed {
             bytes: tracker.base_bytes,
@@ -1024,6 +1116,7 @@ fn upload_recursive(
     cancel: &CancelToken,
     tracker: &mut ProgressTracker,
     event_tx: &Sender<WorkerEvent>,
+    siblings_cache: &mut Option<Vec<ObjectEntry>>,
 ) -> rusty_mtp::Result<bool> {
     if cancel.is_cancelled() {
         return Err(MtpError::Cancelled);
@@ -1046,14 +1139,29 @@ fn upload_recursive(
         meta.is_dir(),
         file_size,
         conflict_policy,
+        siblings_cache,
     )?;
 
     if meta.is_dir() {
-        let folder_handle = match resolved {
+        let (folder_handle, mut child_siblings) = match resolved {
             RemoteTarget::Skip => return Ok(true),
-            RemoteTarget::ExistingFolder(existing_handle) => existing_handle,
+            RemoteTarget::ExistingFolder(existing_handle) => (existing_handle, None),
             RemoteTarget::Create(target_name) => {
-                session.create_folder(storage_id, parent, &target_name)?
+                let handle = session.create_folder(storage_id, parent, &target_name)?;
+                if let Some(cache) = siblings_cache.as_mut() {
+                    cache.push(ObjectEntry {
+                        handle,
+                        storage_id,
+                        parent_handle: parent.unwrap_or(0),
+                        name: target_name,
+                        format: ObjectFormat::Association,
+                        is_folder: true,
+                        size: 0,
+                        date_created: None,
+                        date_modified: None,
+                    });
+                }
+                (handle, Some(Vec::new()))
             }
             RemoteTarget::SkipSameSize => return Ok(true),
         };
@@ -1070,6 +1178,7 @@ fn upload_recursive(
                 cancel,
                 tracker,
                 event_tx,
+                &mut child_siblings,
             )?;
         }
         return Ok(false);
@@ -1088,7 +1197,7 @@ fn upload_recursive(
     let mtime_str = format_local_mtp_timestamp(&meta);
     let mut file = File::open(local_path)
         .map_err(|e| MtpError::Transport(format!("open '{}': {e}", local_path.display())))?;
-    session.upload_stream_with_modified(
+    let new_handle = session.upload_stream_with_modified(
         storage_id,
         parent,
         &target_name,
@@ -1101,8 +1210,36 @@ fn upload_recursive(
                 .map_err(|e| MtpError::Transport(format!("read error: {e}")))
         },
     )?;
+    if let Some(cache) = siblings_cache.as_mut() {
+        cache.push(ObjectEntry {
+            handle: new_handle,
+            storage_id,
+            parent_handle: parent.unwrap_or(0),
+            name: target_name.clone(),
+            format: ObjectFormat::from_filename(&target_name),
+            is_folder: false,
+            size: file_size,
+            date_created: mtime_str.clone(),
+            date_modified: mtime_str,
+        });
+    }
     tracker.finish_file(file_size, event_tx);
     Ok(false)
+}
+
+fn sanitize_download_name(raw: &str) -> rusty_mtp::Result<String> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('/') || raw.contains('\\') {
+        return Err(MtpError::InvalidArgument(format!(
+            "unsafe device entry name: '{raw}'"
+        )));
+    }
+    let mut components = Path::new(raw).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(raw.to_owned()),
+        _ => Err(MtpError::InvalidArgument(format!(
+            "unsafe device entry name: '{raw}'"
+        ))),
+    }
 }
 
 enum LocalTarget {
@@ -1119,7 +1256,8 @@ fn resolve_local_conflict(
     remote_size: u64,
     policy: ConflictPolicy,
 ) -> rusty_mtp::Result<LocalTarget> {
-    let candidate = dest_dir.join(desired_name);
+    let safe_name = sanitize_download_name(desired_name)?;
+    let candidate = dest_dir.join(&safe_name);
     if !candidate.exists() {
         return Ok(LocalTarget::Write(candidate));
     }
@@ -1161,7 +1299,7 @@ fn resolve_local_conflict(
                     existing.insert(item.file_name().to_string_lossy().into_owned());
                 }
             }
-            let renamed = unique_renamed_name(desired_name, &existing);
+            let renamed = unique_renamed_name(&safe_name, &existing);
             Ok(LocalTarget::Write(dest_dir.join(renamed)))
         }
     }
@@ -1329,7 +1467,6 @@ fn download_recursive(
 
     let mut file = if resume_offset > 0 {
         OpenOptions::new()
-            .write(true)
             .append(true)
             .open(&part_path)
             .map_err(|e| MtpError::Transport(format!("reopen '{}': {e}", part_path.display())))?
@@ -1702,6 +1839,76 @@ mod tests {
             .unwrap()
             .as_secs();
         assert_eq!(dl_mtime as i64, pic_entry.modified.unwrap());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn sanitize_download_name_and_paused_queue_non_blocking() {
+        assert!(sanitize_download_name("../escape.txt").is_err());
+        assert!(sanitize_download_name("dir/file.txt").is_err());
+        assert!(sanitize_download_name("dir\\file.txt").is_err());
+        assert!(sanitize_download_name("..").is_err());
+        assert!(sanitize_download_name(".").is_err());
+        assert!(sanitize_download_name("").is_err());
+        assert_eq!(sanitize_download_name("photo.jpg").unwrap(), "photo.jpg");
+
+        let temp_root =
+            std::env::temp_dir().join(format!("rustymtp_pause_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_root);
+        fs::create_dir_all(&temp_root).unwrap();
+        let src_file = temp_root.join("queued.txt");
+        fs::write(&src_file, b"paused queue payload").unwrap();
+
+        let worker = MtpWorkerHandle::spawn();
+        worker.send(WorkerCommand::ConnectMock);
+        let events = wait_until(&worker, |e| matches!(e, WorkerEvent::Connected { .. }));
+        let storage_id = events
+            .iter()
+            .find_map(|e| match e {
+                WorkerEvent::Connected { storages, .. } => storages.first().map(|s| s.storage_id),
+                _ => None,
+            })
+            .unwrap();
+
+        worker.set_queue_paused(true);
+        worker.send(WorkerCommand::Transfer(TransferRequest::Upload {
+            job_id: 99,
+            local_path: src_file,
+            target_storage_id: storage_id,
+            target_parent: None,
+            conflict_policy: ConflictPolicy::Overwrite,
+            cancel: CancelToken::new(),
+        }));
+
+        // Directory listing must still respond immediately while transfer queue is paused.
+        worker.send(WorkerCommand::ListDir {
+            request_id: 200,
+            storage_id,
+            parent: None,
+            cancel: CancelToken::new(),
+        });
+        wait_until(&worker, |e| {
+            matches!(e, WorkerEvent::DirListed { request_id: 200, .. })
+        });
+        let premature = worker.try_recv_all();
+        assert!(!premature.iter().any(|e| matches!(
+            e,
+            WorkerEvent::TransferFinished { job_id: 99, .. }
+        )));
+
+        // Unpausing lets the queued transfer finish.
+        worker.set_queue_paused(false);
+        wait_until(&worker, |e| {
+            matches!(
+                e,
+                WorkerEvent::TransferFinished {
+                    job_id: 99,
+                    status: TransferStatus::Completed { .. },
+                    ..
+                }
+            )
+        });
 
         let _ = fs::remove_dir_all(&temp_root);
     }

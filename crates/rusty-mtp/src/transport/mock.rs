@@ -916,7 +916,7 @@ impl MtpTransport for MockTransport {
         state.handle_bulk_out(data)
     }
 
-    async fn bulk_in<'a>(&'a mut self, max_len: usize) -> Result<Vec<u8>> {
+    async fn bulk_in(&mut self, max_len: usize) -> Result<Vec<u8>> {
         let mut state = self.state.lock().expect("mock lock");
         let Some(mut front) = state.in_queue.pop_front() else {
             return Err(MtpError::Transport(
@@ -930,7 +930,7 @@ impl MtpTransport for MockTransport {
         Ok(front)
     }
 
-    async fn interrupt_in<'a>(&'a mut self, _max_len: usize) -> Result<Vec<u8>> {
+    async fn interrupt_in(&mut self, _max_len: usize) -> Result<Vec<u8>> {
         Ok(Vec::new())
     }
 }

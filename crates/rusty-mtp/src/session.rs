@@ -629,8 +629,9 @@ impl<T: MtpTransport> MtpSession<T> {
         let header = ContainerHeader::decode(&buf)?;
         let expected_len = header.length as usize;
         if header.container_type == ContainerType::Response
-            && expected_len >= CONTAINER_HEADER_LEN
-            && expected_len <= CONTAINER_HEADER_LEN + crate::protocol::container::MAX_CONTAINER_PARAMS * 4
+            && (CONTAINER_HEADER_LEN
+                ..=CONTAINER_HEADER_LEN + crate::protocol::container::MAX_CONTAINER_PARAMS * 4)
+                .contains(&expected_len)
         {
             while buf.len() < expected_len {
                 let chunk = self
@@ -777,13 +778,19 @@ impl<T: MtpTransport> MtpSession<T> {
             };
             if take > 0 {
                 received += take as u64;
-                on_chunk(
+                if let Err(err) = on_chunk(
                     &first_payload[..take],
                     TransferProgress {
                         bytes_transferred: received,
                         total_bytes: total_for_progress,
                     },
-                )?;
+                ) {
+                    self.transport.bulk_in_pipeline_abort();
+                    if matches!(err, MtpError::Cancelled) {
+                        let _ = self.transport.cancel_transaction(tx_id).await;
+                    }
+                    return Err(err);
+                }
             }
             if expected_payload_len.is_some() && first_payload.len() > take {
                 trailing.extend_from_slice(&first_payload[take..]);
@@ -1245,11 +1252,11 @@ mod tests {
             Ok(data.len())
         }
 
-        async fn bulk_in<'a>(&'a mut self, _max_len: usize) -> Result<Vec<u8>> {
+        async fn bulk_in(&mut self, _max_len: usize) -> Result<Vec<u8>> {
             Ok(self.in_chunks.pop_front().unwrap_or_default())
         }
 
-        async fn interrupt_in<'a>(&'a mut self, _max_len: usize) -> Result<Vec<u8>> {
+        async fn interrupt_in(&mut self, _max_len: usize) -> Result<Vec<u8>> {
             Ok(Vec::new())
         }
     }
@@ -1472,15 +1479,15 @@ mod tests {
             Ok(data.len())
         }
 
-        async fn bulk_in<'a>(&'a mut self, _max_len: usize) -> Result<Vec<u8>> {
+        async fn bulk_in(&mut self, _max_len: usize) -> Result<Vec<u8>> {
             Ok(self.in_chunks.pop_front().unwrap_or_default())
         }
 
-        async fn interrupt_in<'a>(&'a mut self, _max_len: usize) -> Result<Vec<u8>> {
+        async fn interrupt_in(&mut self, _max_len: usize) -> Result<Vec<u8>> {
             Ok(Vec::new())
         }
 
-        async fn cancel_transaction<'a>(&'a mut self, tx_id: u32) -> Result<()> {
+        async fn cancel_transaction(&mut self, tx_id: u32) -> Result<()> {
             self.cancelled_txs.push(tx_id);
             self.in_chunks.clear();
             Ok(())
@@ -1560,5 +1567,44 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, MtpError::Cancelled);
         assert_eq!(session.transport().cancelled_txs, vec![2, 4]);
+    }
+
+    #[test]
+    fn first_chunk_cancel_callback_sends_cancel_transaction() {
+        let open_resp = ResponseContainer {
+            code: ResponseCode::Ok,
+            transaction_id: 0,
+            params: vec![],
+        }
+        .encode()
+        .unwrap();
+        let dev_info_payload = build_minimal_device_info_bytes();
+        let mut dev_info_pkt =
+            encode_data_container(OperationCode::GetDeviceInfo, 1, &dev_info_payload);
+        dev_info_pkt.extend_from_slice(
+            &ResponseContainer {
+                code: ResponseCode::Ok,
+                transaction_id: 1,
+                params: vec![],
+            }
+            .encode()
+            .unwrap(),
+        );
+        let file_data = encode_data_container(OperationCode::GetObject, 2, &[0xCD; 8192]);
+        let mut queue = std::collections::VecDeque::from([open_resp, dev_info_pkt]);
+        queue.extend(file_data.chunks(1024).map(|c| c.to_vec()));
+
+        let transport = CancelSpyTransport {
+            cancelled_txs: Vec::new(),
+            in_chunks: queue,
+            max_packet_size: 512,
+        };
+        let mut session = block_on(MtpSession::open(transport)).unwrap();
+        let err = block_on(session.download_stream(1, Some(8192), &CancelToken::new(), |_, _| {
+            Err(MtpError::Cancelled)
+        }))
+        .unwrap_err();
+        assert_eq!(err, MtpError::Cancelled);
+        assert_eq!(session.transport().cancelled_txs, vec![2]);
     }
 }

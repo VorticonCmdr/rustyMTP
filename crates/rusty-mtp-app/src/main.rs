@@ -50,6 +50,7 @@ fn main() {
             KeyBinding::new("cmd-x", CutAction, None),
             KeyBinding::new("cmd-v", PasteAction, None),
             KeyBinding::new("cmd-.", ToggleHiddenAction, None),
+            KeyBinding::new("cmd-b", ToggleSidebarAction, None),
             KeyBinding::new("cmd-alt-s", ToggleSidebarAction, None),
             KeyBinding::new("cmd-t", ToggleTransfersAction, None),
             KeyBinding::new("cmd-,", ToggleAppearanceAction, None),
