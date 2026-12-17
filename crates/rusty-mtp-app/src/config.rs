@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::fs_source::{SortKey, SortOrder};
+
 /// Preset density levels controlling font size, icon scale, and row padding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DensityPreset {
@@ -79,6 +81,7 @@ pub enum ViewMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThemeMode {
     #[default]
+    System,
     Dark,
     Light,
 }
@@ -99,16 +102,23 @@ pub enum ConflictPolicy {
     Rename,
     Overwrite,
     Skip,
+    SkipIfSameSize,
 }
 
 impl ConflictPolicy {
-    pub const ALL: [Self; 3] = [Self::Rename, Self::Overwrite, Self::Skip];
+    pub const ALL: [Self; 4] = [
+        Self::Rename,
+        Self::Overwrite,
+        Self::Skip,
+        Self::SkipIfSameSize,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Rename => "Rename",
             Self::Overwrite => "Overwrite",
             Self::Skip => "Skip",
+            Self::SkipIfSameSize => "Skip Same Size",
         }
     }
 }
@@ -170,6 +180,14 @@ pub struct AppConfig {
     pub pane_layout: PaneLayout,
     pub swapped: bool,
     pub conflict_policy: ConflictPolicy,
+    pub show_sidebar: bool,
+    pub window_width: f32,
+    pub window_height: f32,
+    pub last_local_path: Option<String>,
+    pub local_sort_key: SortKey,
+    pub local_sort_order: SortOrder,
+    pub device_sort_key: SortKey,
+    pub device_sort_order: SortOrder,
 }
 
 impl Default for AppConfig {
@@ -181,7 +199,7 @@ impl Default for AppConfig {
             list_icon_size: density.default_list_icon_size(),
             grid_icon_size: density.default_grid_icon_size(),
             view_mode: ViewMode::List,
-            theme: ThemeMode::Dark,
+            theme: ThemeMode::System,
             show_hidden: false,
             folders_first: true,
             mono_numbers: true,
@@ -191,6 +209,14 @@ impl Default for AppConfig {
             pane_layout: PaneLayout::Dual,
             swapped: false,
             conflict_policy: ConflictPolicy::Rename,
+            show_sidebar: true,
+            window_width: 1220.0,
+            window_height: 780.0,
+            last_local_path: None,
+            local_sort_key: SortKey::Name,
+            local_sort_order: SortOrder::Asc,
+            device_sort_key: SortKey::Name,
+            device_sort_order: SortOrder::Asc,
         }
     }
 }
@@ -241,6 +267,8 @@ impl AppConfig {
         self.column_widths.size = self.column_widths.size.clamp(56.0, 180.0);
         self.column_widths.modified = self.column_widths.modified.clamp(96.0, 220.0);
         self.column_widths.kind = self.column_widths.kind.clamp(52.0, 160.0);
+        self.window_width = self.window_width.clamp(720.0, 3840.0);
+        self.window_height = self.window_height.clamp(480.0, 2160.0);
     }
 
     /// Platform-standard config file path (`~/Library/Application Support/rustymtp/config.toml` on macOS).

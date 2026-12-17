@@ -193,6 +193,16 @@ impl RustyMtpApp {
                     self.dir_cache.clear();
                     self.status_message = Some("Device disconnected".into());
                 }
+                WorkerEvent::StoragesUpdated { storages } => {
+                    self.device_pane.storages = storages;
+                    if self.device_pane.active_storage_id.is_none() {
+                        self.device_pane.active_storage_id =
+                            self.device_pane.storages.first().map(|s| s.storage_id);
+                    }
+                    if !self.device_pane.storages.is_empty() {
+                        self.request_device_dir(true);
+                    }
+                }
                 WorkerEvent::ConnectionError {
                     is_interface_busy,
                     message,
@@ -200,7 +210,30 @@ impl RustyMtpApp {
                     self.connection_busy = is_interface_busy;
                     self.connection_error = Some(message.clone());
                     self.device_pane.loading = false;
+                    self.device_pane.loading_progress = None;
                     self.status_message = Some(message);
+                }
+                WorkerEvent::DirBatch {
+                    request_id,
+                    storage_id,
+                    parent,
+                    entries,
+                    loaded,
+                    total,
+                } => {
+                    if request_id == self.pending_device_list_req
+                        && self.device_pane.active_storage_id == Some(storage_id)
+                        && self.device_pane.current_device_parent() == parent
+                    {
+                        if loaded <= entries.len() {
+                            self.device_pane.raw_entries = entries;
+                        } else {
+                            self.device_pane.raw_entries.extend(entries);
+                        }
+                        self.device_pane.loading = true;
+                        self.device_pane.loading_progress = Some((loaded, total));
+                        self.device_pane.recompute_visible(&self.config);
+                    }
                 }
                 WorkerEvent::DirListed {
                     request_id,
@@ -214,13 +247,38 @@ impl RustyMtpApp {
                         && self.device_pane.current_device_parent() == parent
                     {
                         self.device_pane.loading = false;
+                        self.device_pane.loading_progress = None;
                         self.device_pane.error = None;
                         self.device_pane.raw_entries = entries;
                         self.device_pane.recompute_visible(&self.config);
                     }
                 }
+                WorkerEvent::DevicePathResolved {
+                    path,
+                    entries,
+                    missing_segment,
+                } => {
+                    self.device_pane.loading = false;
+                    self.device_pane.loading_progress = None;
+                    self.device_pane.error = None;
+                    if self.device_pane.device_path != path {
+                        let prev = std::mem::replace(&mut self.device_pane.device_path, path);
+                        self.device_pane.device_back.push(prev);
+                        self.device_pane.device_forward.clear();
+                    }
+                    if let Some(sid) = self.device_pane.active_storage_id {
+                        let parent = self.device_pane.current_device_parent();
+                        self.dir_cache.insert(sid, parent, entries.clone());
+                    }
+                    self.device_pane.raw_entries = entries;
+                    self.device_pane.recompute_visible(&self.config);
+                    if let Some(seg) = missing_segment {
+                        self.status_message = Some(format!("Folder '{seg}' not found on device"));
+                    }
+                }
                 WorkerEvent::DirError { message } => {
                     self.device_pane.loading = false;
+                    self.device_pane.loading_progress = None;
                     self.device_pane.error = Some(message);
                 }
                 WorkerEvent::MutationComplete {
@@ -369,6 +427,7 @@ impl RustyMtpApp {
             request_id: req_id,
             storage_id,
             parent,
+            cancel: CancelToken::new(),
         });
     }
 
@@ -620,6 +679,14 @@ impl RustyMtpApp {
                         .parent()
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "/".into());
+                    let req = TransferRequest::Upload {
+                        job_id,
+                        local_path,
+                        target_storage_id: storage_id,
+                        target_parent: device_parent,
+                        conflict_policy: policy,
+                        cancel: cancel.clone(),
+                    };
                     self.transfers.push(TransferJob {
                         id: job_id,
                         direction: TransferDirection::Upload,
@@ -628,44 +695,46 @@ impl RustyMtpApp {
                         dest_display: device_dest_label.clone(),
                         total_bytes: item.size,
                         status: TransferStatus::Queued,
-                        cancel_token: cancel.clone(),
+                        cancel_token: cancel,
+                        retry_template: Some(req.clone()),
                     });
-                    self.worker.send(WorkerCommand::Transfer(TransferRequest::Upload {
-                        job_id,
-                        local_path,
-                        target_storage_id: storage_id,
-                        target_parent: device_parent,
-                        conflict_policy: policy,
-                        cancel,
-                    }));
+                    self.worker.send(WorkerCommand::Transfer(req));
                     queued_count += 1;
                 }
                 PaneSide::Device => {
                     let Some(handle) = item.handle else {
                         continue;
                     };
+                    let modified = self
+                        .device_pane
+                        .raw_entries
+                        .iter()
+                        .find(|e| e.id == item.id)
+                        .and_then(|e| e.modified);
+                    let req = TransferRequest::Download {
+                        job_id,
+                        handle,
+                        name: item.name.clone(),
+                        is_folder: item.is_folder,
+                        size: item.size,
+                        modified,
+                        storage_id,
+                        dest_dir: local_dest_dir.clone(),
+                        conflict_policy: policy,
+                        cancel: cancel.clone(),
+                    };
                     self.transfers.push(TransferJob {
                         id: job_id,
                         direction: TransferDirection::Download,
-                        name: item.name.clone(),
+                        name: item.name,
                         source_display: device_dest_label.clone(),
                         dest_display: local_dest_label.clone(),
                         total_bytes: item.size,
                         status: TransferStatus::Queued,
-                        cancel_token: cancel.clone(),
+                        cancel_token: cancel,
+                        retry_template: Some(req.clone()),
                     });
-                    self.worker
-                        .send(WorkerCommand::Transfer(TransferRequest::Download {
-                            job_id,
-                            handle,
-                            name: item.name,
-                            is_folder: item.is_folder,
-                            size: item.size,
-                            storage_id,
-                            dest_dir: local_dest_dir.clone(),
-                            conflict_policy: policy,
-                            cancel,
-                        }));
+                    self.worker.send(WorkerCommand::Transfer(req));
                     queued_count += 1;
                 }
             }
@@ -735,8 +804,9 @@ impl RustyMtpApp {
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.config.theme = match self.config.theme {
+            ThemeMode::System => ThemeMode::Dark,
             ThemeMode::Dark => ThemeMode::Light,
-            ThemeMode::Light => ThemeMode::Dark,
+            ThemeMode::Light => ThemeMode::System,
         };
         self.save_config();
         cx.notify();

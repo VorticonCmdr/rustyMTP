@@ -2,6 +2,7 @@ pub mod local;
 
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone};
 use rusty_mtp::ObjectEntry;
+use serde::{Deserialize, Serialize};
 
 /// Semantic file classification for compact icons, sorting, and Kind column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -78,7 +79,7 @@ pub struct FileEntry {
     pub kind_label: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortKey {
     Name,
     Size,
@@ -86,7 +87,7 @@ pub enum SortKey {
     Kind,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortOrder {
     Asc,
     Desc,

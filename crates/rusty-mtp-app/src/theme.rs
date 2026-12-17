@@ -1,4 +1,4 @@
-use gpui::{Rgba, rgb};
+use gpui::{Rgba, WindowAppearance, rgb};
 
 use crate::config::ThemeMode;
 use crate::fs_source::FileKind;
@@ -41,8 +41,19 @@ pub struct ThemeColors {
 
 impl ThemeColors {
     pub fn for_mode(mode: ThemeMode) -> Self {
-        match mode {
-            ThemeMode::Dark => Self {
+        Self::for_mode_and_appearance(mode, WindowAppearance::Dark)
+    }
+
+    pub fn for_mode_and_appearance(mode: ThemeMode, appearance: WindowAppearance) -> Self {
+        let effective = match mode {
+            ThemeMode::System => match appearance {
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
+                WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
+            },
+            other => other,
+        };
+        match effective {
+            ThemeMode::Dark | ThemeMode::System => Self {
                 bg_window: rgb(0x14161A),
                 bg_toolbar: rgb(0x1A1D23),
                 bg_surface: rgb(0x181B20),

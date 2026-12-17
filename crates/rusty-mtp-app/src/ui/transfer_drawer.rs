@@ -75,6 +75,7 @@ pub fn render_transfer_drawer(
                                 ConflictPolicy::Rename => "conflict-rename",
                                 ConflictPolicy::Overwrite => "conflict-overwrite",
                                 ConflictPolicy::Skip => "conflict-skip",
+                                ConflictPolicy::SkipIfSameSize => "conflict-skip-same-size",
                             };
                             div()
                                 .id(id)

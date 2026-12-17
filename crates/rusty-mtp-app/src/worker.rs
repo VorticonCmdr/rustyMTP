@@ -1,20 +1,25 @@
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use chrono::{DateTime, Local};
 use pollster::block_on;
 use rusty_mtp::transport::mock::{MockOptions, MockTransport};
 use rusty_mtp::{
-    CancelToken, MtpError, MtpSession, NusbTransport, ObjectEntry, StorageInfo, list_mtp_devices,
+    CancelToken, MtpError, MtpHotplugEvent, MtpHotplugWatcher, MtpSession, NusbTransport,
+    ObjectEntry, StorageInfo, list_mtp_devices,
 };
 
 use crate::config::ConflictPolicy;
 use crate::fs_source::{FileEntry, object_to_file_entry};
 use crate::transfer::{TransferRequest, TransferStatus, unique_renamed_name};
+use crate::ui::pane::DeviceCrumb;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -31,6 +36,15 @@ pub enum WorkerCommand {
     ScanDevices {
         auto_connect: bool,
     },
+    HotplugUpdate {
+        has_attach: bool,
+    },
+    KillPtpCameraAndRetry,
+    RefreshStorages,
+    NavigateDevicePath {
+        storage_id: u32,
+        segments: Vec<String>,
+    },
     ConnectLive {
         device_index: usize,
     },
@@ -40,6 +54,7 @@ pub enum WorkerCommand {
         request_id: u64,
         storage_id: u32,
         parent: Option<u32>,
+        cancel: CancelToken,
     },
     CreateFolder {
         storage_id: u32,
@@ -75,16 +90,32 @@ pub enum WorkerEvent {
         device_label: String,
         storages: Vec<StorageInfo>,
     },
+    StoragesUpdated {
+        storages: Vec<StorageInfo>,
+    },
     Disconnected,
     ConnectionError {
         is_interface_busy: bool,
         message: String,
+    },
+    DirBatch {
+        request_id: u64,
+        storage_id: u32,
+        parent: Option<u32>,
+        entries: Vec<FileEntry>,
+        loaded: usize,
+        total: usize,
     },
     DirListed {
         request_id: u64,
         storage_id: u32,
         parent: Option<u32>,
         entries: Vec<FileEntry>,
+    },
+    DevicePathResolved {
+        path: Vec<DeviceCrumb>,
+        entries: Vec<FileEntry>,
+        missing_segment: Option<String>,
     },
     DirError {
         message: String,
@@ -119,6 +150,8 @@ pub enum WorkerEvent {
 pub struct MtpWorkerHandle {
     cmd_tx: Sender<WorkerCommand>,
     event_rx: Receiver<WorkerEvent>,
+    queue_paused: Arc<AtomicBool>,
+    last_list_cancel: Mutex<Option<CancelToken>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -126,19 +159,45 @@ impl MtpWorkerHandle {
     pub fn spawn() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
+        let queue_paused = Arc::new(AtomicBool::new(false));
+
+        let worker_paused = Arc::clone(&queue_paused);
         let join = thread::Builder::new()
             .name("rustymtp-worker".into())
-            .spawn(move || worker_loop(cmd_rx, event_tx))
+            .spawn(move || worker_loop(cmd_rx, event_tx, worker_paused))
             .expect("spawn MTP worker thread");
+
+        let hotplug_tx = cmd_tx.clone();
+        let _ = thread::Builder::new()
+            .name("rustymtp-hotplug".into())
+            .spawn(move || hotplug_watch_loop(hotplug_tx));
+
         Self {
             cmd_tx,
             event_rx,
+            queue_paused,
+            last_list_cancel: Mutex::new(None),
             join: Some(join),
         }
     }
 
     pub fn send(&self, cmd: WorkerCommand) {
+        if let WorkerCommand::ListDir { cancel, .. } = &cmd {
+            if let Ok(mut guard) = self.last_list_cancel.lock() {
+                if let Some(prev) = guard.replace(cancel.clone()) {
+                    prev.cancel();
+                }
+            }
+        }
         let _ = self.cmd_tx.send(cmd);
+    }
+
+    pub fn set_queue_paused(&self, paused: bool) {
+        self.queue_paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn is_queue_paused(&self) -> bool {
+        self.queue_paused.load(Ordering::Relaxed)
     }
 
     pub fn try_recv_all(&self) -> Vec<WorkerEvent> {
@@ -152,10 +211,31 @@ impl MtpWorkerHandle {
 
 impl Drop for MtpWorkerHandle {
     fn drop(&mut self) {
+        self.queue_paused.store(false, Ordering::Relaxed);
+        if let Ok(mut guard) = self.last_list_cancel.lock() {
+            if let Some(prev) = guard.take() {
+                prev.cancel();
+            }
+        }
         let _ = self.cmd_tx.send(WorkerCommand::Shutdown);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+    }
+}
+
+fn hotplug_watch_loop(cmd_tx: Sender<WorkerCommand>) {
+    let Ok(mut watcher) = MtpHotplugWatcher::new() else {
+        return;
+    };
+    while let Some(first) = block_on(watcher.next_event()) {
+        let mut has_attach = matches!(first, MtpHotplugEvent::Connected(_));
+        // Debounce rapid USB re-enumeration bursts when Android switches modes.
+        thread::sleep(Duration::from_millis(350));
+        if cmd_tx.send(WorkerCommand::HotplugUpdate { has_attach }).is_err() {
+            break;
+        }
+        let _ = &mut has_attach;
     }
 }
 
@@ -214,6 +294,31 @@ impl ActiveSession {
         }
     }
 
+    fn list_dir_streaming<F>(
+        &mut self,
+        storage_id: u32,
+        parent: Option<u32>,
+        cancel: &CancelToken,
+        on_batch: F,
+    ) -> rusty_mtp::Result<Vec<ObjectEntry>>
+    where
+        F: FnMut(&[ObjectEntry], usize, usize) + Send,
+    {
+        match self {
+            Self::None => Err(MtpError::SessionNotOpen),
+            Self::Live(s) => block_on(s.list_dir_streaming(storage_id, parent, cancel, on_batch)),
+            Self::Mock(s) => block_on(s.list_dir_streaming(storage_id, parent, cancel, on_batch)),
+        }
+    }
+
+    fn supports_partial_download(&self, total_size: u64) -> bool {
+        match self {
+            Self::None => false,
+            Self::Live(s) => s.supports_partial_download(total_size),
+            Self::Mock(s) => s.supports_partial_download(total_size),
+        }
+    }
+
     fn create_folder(
         &mut self,
         storage_id: u32,
@@ -243,63 +348,84 @@ impl ActiveSession {
         }
     }
 
-    fn upload_stream<F>(
+    fn upload_stream_with_modified<F>(
         &mut self,
         storage_id: u32,
         parent: Option<u32>,
         filename: &str,
         total_size: u64,
+        date_modified: Option<&str>,
         cancel: &CancelToken,
         read_chunk: F,
     ) -> rusty_mtp::Result<u32>
     where
-        F: FnMut(&mut [u8], rusty_mtp::TransferProgress) -> rusty_mtp::Result<usize>,
+        F: FnMut(&mut [u8], rusty_mtp::TransferProgress) -> rusty_mtp::Result<usize> + Send,
     {
         match self {
             Self::None => Err(MtpError::SessionNotOpen),
-            Self::Live(s) => block_on(s.upload_stream(
+            Self::Live(s) => block_on(s.upload_stream_with_modified(
                 storage_id,
                 parent,
                 filename,
                 total_size,
+                date_modified,
                 cancel,
                 read_chunk,
             )),
-            Self::Mock(s) => block_on(s.upload_stream(
+            Self::Mock(s) => block_on(s.upload_stream_with_modified(
                 storage_id,
                 parent,
                 filename,
                 total_size,
+                date_modified,
                 cancel,
                 read_chunk,
             )),
         }
     }
 
-    fn download_stream<F>(
+    fn download_stream_from<F>(
         &mut self,
         handle: u32,
-        known_size: Option<u64>,
+        start_offset: u64,
+        total_size: u64,
         cancel: &CancelToken,
         on_chunk: F,
     ) -> rusty_mtp::Result<u64>
     where
-        F: FnMut(&[u8], rusty_mtp::TransferProgress) -> rusty_mtp::Result<()>,
+        F: FnMut(&[u8], rusty_mtp::TransferProgress) -> rusty_mtp::Result<()> + Send,
     {
         match self {
             Self::None => Err(MtpError::SessionNotOpen),
-            Self::Live(s) => block_on(s.download_stream(handle, known_size, cancel, on_chunk)),
-            Self::Mock(s) => block_on(s.download_stream(handle, known_size, cancel, on_chunk)),
+            Self::Live(s) => {
+                block_on(s.download_stream_from(handle, start_offset, total_size, cancel, on_chunk))
+            }
+            Self::Mock(s) => {
+                block_on(s.download_stream_from(handle, start_offset, total_size, cancel, on_chunk))
+            }
         }
     }
 }
 
-fn worker_loop(cmd_rx: Receiver<WorkerCommand>, event_tx: Sender<WorkerEvent>) {
+fn worker_loop(
+    cmd_rx: Receiver<WorkerCommand>,
+    event_tx: Sender<WorkerEvent>,
+    queue_paused: Arc<AtomicBool>,
+) {
     let mut session = ActiveSession::None;
 
     while let Ok(cmd) = cmd_rx.recv() {
         if matches!(cmd, WorkerCommand::Shutdown) {
             break;
+        }
+        if let WorkerCommand::Transfer(ref req) = cmd {
+            let cancel = match req {
+                TransferRequest::Upload { cancel, .. } => cancel,
+                TransferRequest::Download { cancel, .. } => cancel,
+            };
+            while queue_paused.load(Ordering::Relaxed) && !cancel.is_cancelled() {
+                thread::sleep(Duration::from_millis(80));
+            }
         }
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             handle_worker_command(cmd, &mut session, &event_tx);
@@ -419,26 +545,135 @@ fn handle_worker_command(
                 Err(err) => emit_connection_error(err, event_tx),
             }
         }
+        WorkerCommand::HotplugUpdate { has_attach } => {
+            if has_attach {
+                handle_worker_command(
+                    WorkerCommand::ScanDevices {
+                        auto_connect: !session.is_connected(),
+                    },
+                    session,
+                    event_tx,
+                );
+            } else {
+                handle_worker_command(
+                    WorkerCommand::ScanDevices { auto_connect: false },
+                    session,
+                    event_tx,
+                );
+                if matches!(session, ActiveSession::Live(_)) && session.storages().is_err() {
+                    session.close_current();
+                    let _ = event_tx.send(WorkerEvent::Disconnected);
+                }
+            }
+        }
+        WorkerCommand::KillPtpCameraAndRetry => {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = std::process::Command::new("killall")
+                    .arg("ptpcamerad")
+                    .status();
+            }
+            thread::sleep(Duration::from_millis(350));
+            handle_worker_command(
+                WorkerCommand::ScanDevices { auto_connect: true },
+                session,
+                event_tx,
+            );
+        }
+        WorkerCommand::RefreshStorages => match session.storages() {
+            Ok(storages) => {
+                let _ = event_tx.send(WorkerEvent::StoragesUpdated { storages });
+            }
+            Err(err) => emit_connection_error(err, event_tx),
+        },
+        WorkerCommand::NavigateDevicePath {
+            storage_id,
+            segments,
+        } => {
+            let mut path = Vec::new();
+            let mut parent: Option<u32> = None;
+            let mut missing_segment = None;
+            for seg in segments {
+                match session.list_dir(storage_id, parent) {
+                    Ok(entries) => {
+                        if let Some(folder) = entries
+                            .into_iter()
+                            .find(|e| e.is_folder && e.name.eq_ignore_ascii_case(&seg))
+                        {
+                            parent = Some(folder.handle);
+                            path.push(DeviceCrumb {
+                                name: folder.name,
+                                handle: Some(folder.handle),
+                            });
+                        } else {
+                            missing_segment = Some(seg);
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(WorkerEvent::DirError {
+                            message: err.to_string(),
+                        });
+                        return;
+                    }
+                }
+            }
+            match session.list_dir(storage_id, parent) {
+                Ok(objs) => {
+                    let entries = objs.into_iter().map(object_to_file_entry).collect();
+                    let _ = event_tx.send(WorkerEvent::DevicePathResolved {
+                        path,
+                        entries,
+                        missing_segment,
+                    });
+                }
+                Err(err) => {
+                    let _ = event_tx.send(WorkerEvent::DirError {
+                        message: err.to_string(),
+                    });
+                }
+            }
+        }
         WorkerCommand::ListDir {
             request_id,
             storage_id,
             parent,
-        } => match session.list_dir(storage_id, parent) {
-            Ok(objs) => {
-                let entries = objs.into_iter().map(object_to_file_entry).collect();
-                let _ = event_tx.send(WorkerEvent::DirListed {
-                    request_id,
-                    storage_id,
-                    parent,
-                    entries,
-                });
+            cancel,
+        } => {
+            let res = session.list_dir_streaming(
+                storage_id,
+                parent,
+                &cancel,
+                |batch, loaded, total| {
+                    let entries = batch.iter().cloned().map(object_to_file_entry).collect();
+                    let _ = event_tx.send(WorkerEvent::DirBatch {
+                        request_id,
+                        storage_id,
+                        parent,
+                        entries,
+                        loaded,
+                        total,
+                    });
+                },
+            );
+            match res {
+                Ok(objs) => {
+                    let entries = objs.into_iter().map(object_to_file_entry).collect();
+                    let _ = event_tx.send(WorkerEvent::DirListed {
+                        request_id,
+                        storage_id,
+                        parent,
+                        entries,
+                    });
+                }
+                Err(MtpError::Cancelled) => {}
+                Err(err) => {
+                    let _ = event_tx.send(WorkerEvent::DirError {
+                        message: err.to_string(),
+                    });
+                }
             }
-            Err(err) => {
-                let _ = event_tx.send(WorkerEvent::DirError {
-                    message: err.to_string(),
-                });
-            }
-        },
+        }
         WorkerCommand::CreateFolder {
             storage_id,
             parent,
@@ -523,6 +758,7 @@ fn handle_worker_command(
                 name,
                 is_folder,
                 size,
+                modified,
                 storage_id,
                 dest_dir,
                 conflict_policy,
@@ -534,6 +770,7 @@ fn handle_worker_command(
                 &name,
                 is_folder,
                 size,
+                modified,
                 storage_id,
                 &dest_dir,
                 conflict_policy,
@@ -647,6 +884,8 @@ fn compute_local_size(path: &Path) -> std::io::Result<u64> {
 
 enum RemoteTarget {
     Create(String),
+    ExistingFolder(u32),
+    SkipSameSize,
     Skip,
 }
 
@@ -655,6 +894,8 @@ fn resolve_remote_conflict(
     storage_id: u32,
     parent: Option<u32>,
     desired_name: &str,
+    local_is_dir: bool,
+    local_size: u64,
     policy: ConflictPolicy,
 ) -> rusty_mtp::Result<RemoteTarget> {
     let siblings = session.list_dir(storage_id, parent)?;
@@ -662,6 +903,16 @@ fn resolve_remote_conflict(
     if let Some(conflict) = siblings.into_iter().find(|e| e.name == desired_name) {
         match policy {
             ConflictPolicy::Skip => Ok(RemoteTarget::Skip),
+            ConflictPolicy::SkipIfSameSize => {
+                if local_is_dir && conflict.is_folder {
+                    Ok(RemoteTarget::ExistingFolder(conflict.handle))
+                } else if !local_is_dir && !conflict.is_folder && conflict.size == local_size {
+                    Ok(RemoteTarget::SkipSameSize)
+                } else {
+                    session.delete(conflict.handle)?;
+                    Ok(RemoteTarget::Create(desired_name.to_owned()))
+                }
+            }
             ConflictPolicy::Overwrite => {
                 session.delete(conflict.handle)?;
                 Ok(RemoteTarget::Create(desired_name.to_owned()))
@@ -673,6 +924,22 @@ fn resolve_remote_conflict(
         }
     } else {
         Ok(RemoteTarget::Create(desired_name.to_owned()))
+    }
+}
+
+fn format_local_mtp_timestamp(meta: &fs::Metadata) -> Option<String> {
+    let mtime = meta.modified().ok()?;
+    let dt: DateTime<Local> = mtime.into();
+    Some(dt.format("%Y%m%dT%H%M%S").to_string())
+}
+
+fn apply_local_modified(path: &Path, modified_secs: Option<i64>) {
+    let Some(secs) = modified_secs.filter(|&s| s > 0) else {
+        return;
+    };
+    let target_time = UNIX_EPOCH + Duration::from_secs(secs as u64);
+    if let Ok(file) = File::options().write(true).open(path) {
+        let _ = file.set_modified(target_time);
     }
 }
 
@@ -771,16 +1038,29 @@ fn upload_recursive(
         .and_then(|s| s.to_str())
         .ok_or_else(|| MtpError::InvalidArgument("invalid local file name".into()))?;
 
-    let target_name = match resolve_remote_conflict(session, storage_id, parent, name, conflict_policy)? {
-        RemoteTarget::Skip => return Ok(true),
-        RemoteTarget::Create(n) => n,
-    };
-
     let meta = fs::metadata(local_path)
         .map_err(|e| MtpError::Transport(format!("stat '{}': {e}", local_path.display())))?;
+    let file_size = meta.len();
+
+    let resolved = resolve_remote_conflict(
+        session,
+        storage_id,
+        parent,
+        name,
+        meta.is_dir(),
+        file_size,
+        conflict_policy,
+    )?;
 
     if meta.is_dir() {
-        let folder_handle = session.create_folder(storage_id, parent, &target_name)?;
+        let folder_handle = match resolved {
+            RemoteTarget::Skip => return Ok(true),
+            RemoteTarget::ExistingFolder(existing_handle) => existing_handle,
+            RemoteTarget::Create(target_name) => {
+                session.create_folder(storage_id, parent, &target_name)?
+            }
+            RemoteTarget::SkipSameSize => return Ok(true),
+        };
         let entries = fs::read_dir(local_path)
             .map_err(|e| MtpError::Transport(format!("read_dir '{}': {e}", local_path.display())))?;
         for entry in entries {
@@ -799,14 +1079,25 @@ fn upload_recursive(
         return Ok(false);
     }
 
-    let file_size = meta.len();
+    let target_name = match resolved {
+        RemoteTarget::Skip => return Ok(true),
+        RemoteTarget::SkipSameSize => {
+            tracker.finish_file(file_size, event_tx);
+            return Ok(true);
+        }
+        RemoteTarget::Create(n) => n,
+        RemoteTarget::ExistingFolder(_) => name.to_owned(),
+    };
+
+    let mtime_str = format_local_mtp_timestamp(&meta);
     let mut file = File::open(local_path)
         .map_err(|e| MtpError::Transport(format!("open '{}': {e}", local_path.display())))?;
-    session.upload_stream(
+    session.upload_stream_with_modified(
         storage_id,
         parent,
         &target_name,
         file_size,
+        mtime_str.as_deref(),
         cancel,
         |buf, prog| {
             tracker.update(prog.bytes_transferred, false, event_tx);
@@ -820,12 +1111,16 @@ fn upload_recursive(
 
 enum LocalTarget {
     Write(PathBuf),
+    ExistingFolder(PathBuf),
+    SkipSameSize,
     Skip,
 }
 
 fn resolve_local_conflict(
     dest_dir: &Path,
     desired_name: &str,
+    is_folder: bool,
+    remote_size: u64,
     policy: ConflictPolicy,
 ) -> rusty_mtp::Result<LocalTarget> {
     let candidate = dest_dir.join(desired_name);
@@ -834,6 +1129,25 @@ fn resolve_local_conflict(
     }
     match policy {
         ConflictPolicy::Skip => Ok(LocalTarget::Skip),
+        ConflictPolicy::SkipIfSameSize => {
+            if is_folder && candidate.is_dir() {
+                Ok(LocalTarget::ExistingFolder(candidate))
+            } else if !is_folder
+                && candidate.is_file()
+                && fs::metadata(&candidate).is_ok_and(|m| m.len() == remote_size)
+            {
+                Ok(LocalTarget::SkipSameSize)
+            } else {
+                if candidate.is_dir() {
+                    fs::remove_dir_all(&candidate)
+                        .map_err(|e| MtpError::Transport(format!("remove existing dir: {e}")))?;
+                } else {
+                    fs::remove_file(&candidate)
+                        .map_err(|e| MtpError::Transport(format!("remove existing file: {e}")))?;
+                }
+                Ok(LocalTarget::Write(candidate))
+            }
+        }
         ConflictPolicy::Overwrite => {
             if candidate.is_dir() {
                 fs::remove_dir_all(&candidate)
@@ -865,6 +1179,7 @@ fn handle_download(
     name: &str,
     is_folder: bool,
     size: u64,
+    modified: Option<i64>,
     storage_id: u32,
     dest_dir: &Path,
     conflict_policy: ConflictPolicy,
@@ -899,6 +1214,7 @@ fn handle_download(
         name,
         is_folder,
         size,
+        modified,
         storage_id,
         dest_dir,
         conflict_policy,
@@ -909,7 +1225,11 @@ fn handle_download(
 
     let status = match outcome {
         Ok(true) => TransferStatus::Skipped {
-            reason: "Already exists".into(),
+            reason: if conflict_policy == ConflictPolicy::SkipIfSameSize {
+                "Same size".into()
+            } else {
+                "Already exists".into()
+            },
         },
         Ok(false) => TransferStatus::Completed {
             bytes: tracker.base_bytes,
@@ -957,6 +1277,7 @@ fn download_recursive(
     name: &str,
     is_folder: bool,
     size: u64,
+    modified: Option<i64>,
     storage_id: u32,
     dest_dir: &Path,
     conflict_policy: ConflictPolicy,
@@ -968,9 +1289,13 @@ fn download_recursive(
         return Err(MtpError::Cancelled);
     }
 
-    let final_path = match resolve_local_conflict(dest_dir, name, conflict_policy)? {
+    let final_path = match resolve_local_conflict(dest_dir, name, is_folder, size, conflict_policy)? {
         LocalTarget::Skip => return Ok(true),
-        LocalTarget::Write(p) => p,
+        LocalTarget::SkipSameSize => {
+            tracker.finish_file(size, event_tx);
+            return Ok(true);
+        }
+        LocalTarget::ExistingFolder(p) | LocalTarget::Write(p) => p,
     };
 
     if is_folder {
@@ -978,12 +1303,14 @@ fn download_recursive(
             .map_err(|e| MtpError::Transport(format!("create_dir '{}': {e}", final_path.display())))?;
         let children = session.list_dir(storage_id, Some(handle))?;
         for child in children {
+            let child_entry = object_to_file_entry(child.clone());
             let _ = download_recursive(
                 session,
                 child.handle,
                 &child.name,
                 child.is_folder,
                 child.size,
+                child_entry.modified,
                 storage_id,
                 &final_path,
                 conflict_policy,
@@ -996,10 +1323,26 @@ fn download_recursive(
     }
 
     let part_path = part_file_path(&final_path);
-    let mut file = File::create(&part_path)
-        .map_err(|e| MtpError::Transport(format!("create '{}': {e}", part_path.display())))?;
+    let existing_part_len = fs::metadata(&part_path).ok().map(|m| m.len()).unwrap_or(0);
+    let resume_offset =
+        if existing_part_len > 0 && existing_part_len < size && session.supports_partial_download(size) {
+            existing_part_len
+        } else {
+            0
+        };
 
-    let res = session.download_stream(handle, Some(size), cancel, |chunk, prog| {
+    let mut file = if resume_offset > 0 {
+        OpenOptions::new()
+            .write(true)
+            .append(true)
+            .open(&part_path)
+            .map_err(|e| MtpError::Transport(format!("reopen '{}': {e}", part_path.display())))?
+    } else {
+        File::create(&part_path)
+            .map_err(|e| MtpError::Transport(format!("create '{}': {e}", part_path.display())))?
+    };
+
+    let res = session.download_stream_from(handle, resume_offset, size, cancel, |chunk, prog| {
         tracker.update(prog.bytes_transferred, false, event_tx);
         file.write_all(chunk)
             .map_err(|e| MtpError::Transport(format!("write '{}': {e}", part_path.display())))
@@ -1012,11 +1355,17 @@ fn download_recursive(
                 let _ = fs::remove_file(&part_path);
                 MtpError::Transport(format!("finalize '{}': {e}", final_path.display()))
             })?;
+            apply_local_modified(&final_path, modified);
             tracker.finish_file(written, event_tx);
             Ok(false)
         }
         Err(err) => {
-            let _ = fs::remove_file(&part_path);
+            let keep_for_resume = fs::metadata(&part_path)
+                .ok()
+                .is_some_and(|m| m.len() >= 1024 * 1024);
+            if !keep_for_resume {
+                let _ = fs::remove_file(&part_path);
+            }
             Err(err)
         }
     }
@@ -1152,6 +1501,7 @@ mod tests {
             request_id: 99,
             storage_id,
             parent: None,
+            cancel: CancelToken::new(),
         });
         let listed = wait_until(&worker, |e| {
             matches!(e, WorkerEvent::DirListed { request_id: 99, .. })
@@ -1179,6 +1529,7 @@ mod tests {
             name: sample_entry.name.clone(),
             is_folder: false,
             size: sample_entry.size,
+            modified: sample_entry.modified,
             storage_id,
             dest_dir: dl_dir.clone(),
             conflict_policy: ConflictPolicy::Overwrite,
@@ -1214,6 +1565,147 @@ mod tests {
                 ..
             }
         )));
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn worker_skip_if_same_size_timestamps_and_part_resume() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "rustymtp_worker_resume_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_root);
+        fs::create_dir_all(&temp_root).unwrap();
+
+        let src_dir = temp_root.join("album");
+        fs::create_dir_all(&src_dir).unwrap();
+        let photo = src_dir.join("pic.jpg");
+        let body = b"0123456789abcdef0123456789abcdef";
+        fs::write(&photo, body).unwrap();
+        let past_time = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::options()
+            .write(true)
+            .open(&photo)
+            .unwrap()
+            .set_modified(past_time)
+            .unwrap();
+
+        let worker = MtpWorkerHandle::spawn();
+        worker.send(WorkerCommand::ConnectMock);
+        let events = wait_until(&worker, |e| matches!(e, WorkerEvent::Connected { .. }));
+        let storage_id = events
+            .iter()
+            .find_map(|e| match e {
+                WorkerEvent::Connected { storages, .. } => storages.first().map(|s| s.storage_id),
+                _ => None,
+            })
+            .unwrap();
+
+        // 1. Upload folder
+        worker.send(WorkerCommand::Transfer(TransferRequest::Upload {
+            job_id: 1,
+            local_path: src_dir.clone(),
+            target_storage_id: storage_id,
+            target_parent: None,
+            conflict_policy: ConflictPolicy::SkipIfSameSize,
+            cancel: CancelToken::new(),
+        }));
+        wait_until(&worker, |e| {
+            matches!(e, WorkerEvent::TransferFinished { job_id: 1, .. })
+        });
+
+        // 2. Upload single file with SkipIfSameSize inside existing folder -> should skip
+        worker.send(WorkerCommand::ListDir {
+            request_id: 10,
+            storage_id,
+            parent: None,
+            cancel: CancelToken::new(),
+        });
+        let evs = wait_until(&worker, |e| {
+            matches!(e, WorkerEvent::DirListed { request_id: 10, .. })
+        });
+        let album_handle = evs
+            .into_iter()
+            .find_map(|e| match e {
+                WorkerEvent::DirListed { entries, .. } => {
+                    entries.into_iter().find(|i| i.name == "album")?.handle
+                }
+                _ => None,
+            })
+            .unwrap();
+
+        worker.send(WorkerCommand::Transfer(TransferRequest::Upload {
+            job_id: 2,
+            local_path: photo.clone(),
+            target_storage_id: storage_id,
+            target_parent: Some(album_handle),
+            conflict_policy: ConflictPolicy::SkipIfSameSize,
+            cancel: CancelToken::new(),
+        }));
+        let evs = wait_until(&worker, |e| {
+            matches!(e, WorkerEvent::TransferFinished { job_id: 2, .. })
+        });
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            WorkerEvent::TransferFinished {
+                job_id: 2,
+                status: TransferStatus::Skipped { .. },
+                ..
+            }
+        )));
+
+        // 3. Fetch pic entry on device & test partial .part resume + timestamp preservation
+        worker.send(WorkerCommand::ListDir {
+            request_id: 11,
+            storage_id,
+            parent: Some(album_handle),
+            cancel: CancelToken::new(),
+        });
+        let evs = wait_until(&worker, |e| {
+            matches!(e, WorkerEvent::DirListed { request_id: 11, .. })
+        });
+        let pic_entry = evs
+            .into_iter()
+            .find_map(|e| match e {
+                WorkerEvent::DirListed { entries, .. } => {
+                    entries.into_iter().find(|i| i.name == "pic.jpg")
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(pic_entry.modified.is_some());
+
+        let dl_dir = temp_root.join("dl");
+        fs::create_dir_all(&dl_dir).unwrap();
+        let final_dl = dl_dir.join("pic.jpg");
+        let part_dl = part_file_path(&final_dl);
+        fs::write(&part_dl, &body[..10]).unwrap();
+
+        worker.send(WorkerCommand::Transfer(TransferRequest::Download {
+            job_id: 3,
+            handle: pic_entry.handle.unwrap(),
+            name: pic_entry.name.clone(),
+            is_folder: false,
+            size: pic_entry.size,
+            modified: pic_entry.modified,
+            storage_id,
+            dest_dir: dl_dir.clone(),
+            conflict_policy: ConflictPolicy::Overwrite,
+            cancel: CancelToken::new(),
+        }));
+        wait_until(&worker, |e| {
+            matches!(e, WorkerEvent::TransferFinished { job_id: 3, .. })
+        });
+        assert_eq!(fs::read(&final_dl).unwrap(), body);
+        let dl_mtime = fs::metadata(&final_dl)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(dl_mtime as i64, pic_entry.modified.unwrap());
 
         let _ = fs::remove_dir_all(&temp_root);
     }

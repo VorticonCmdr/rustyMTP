@@ -80,6 +80,7 @@ pub struct FilePaneState {
     pub inline_prompt: InlinePrompt,
     pub error: Option<String>,
     pub loading: bool,
+    pub loading_progress: Option<(usize, usize)>,
     pub scroll_handle: UniformListScrollHandle,
 }
 
@@ -109,6 +110,7 @@ impl FilePaneState {
             inline_prompt: InlinePrompt::None,
             error: None,
             loading: false,
+            loading_progress: None,
             scroll_handle: UniformListScrollHandle::new(),
         }
     }

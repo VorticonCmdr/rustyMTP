@@ -63,6 +63,53 @@ pub struct TransferJob {
     pub total_bytes: u64,
     pub status: TransferStatus,
     pub cancel_token: CancelToken,
+    pub retry_template: Option<TransferRequest>,
+}
+
+impl TransferJob {
+    /// Clone the original request template with a fresh `CancelToken` and `new_job_id` for retry.
+    pub fn build_retry_request(&self, new_job_id: u64) -> Option<(TransferRequest, CancelToken)> {
+        let cancel = CancelToken::new();
+        let req = match self.retry_template.as_ref()? {
+            TransferRequest::Upload {
+                local_path,
+                target_storage_id,
+                target_parent,
+                conflict_policy,
+                ..
+            } => TransferRequest::Upload {
+                job_id: new_job_id,
+                local_path: local_path.clone(),
+                target_storage_id: *target_storage_id,
+                target_parent: *target_parent,
+                conflict_policy: *conflict_policy,
+                cancel: cancel.clone(),
+            },
+            TransferRequest::Download {
+                handle,
+                name,
+                is_folder,
+                size,
+                modified,
+                storage_id,
+                dest_dir,
+                conflict_policy,
+                ..
+            } => TransferRequest::Download {
+                job_id: new_job_id,
+                handle: *handle,
+                name: name.clone(),
+                is_folder: *is_folder,
+                size: *size,
+                modified: *modified,
+                storage_id: *storage_id,
+                dest_dir: dest_dir.clone(),
+                conflict_policy: *conflict_policy,
+                cancel: cancel.clone(),
+            },
+        };
+        Some((req, cancel))
+    }
 }
 
 /// Command payload dispatched to the background MTP worker.
@@ -82,6 +129,7 @@ pub enum TransferRequest {
         name: String,
         is_folder: bool,
         size: u64,
+        modified: Option<i64>,
         storage_id: u32,
         dest_dir: PathBuf,
         conflict_policy: ConflictPolicy,

@@ -210,6 +210,7 @@ pub fn render_toolbar(
                     pill_button(
                         "toggle-theme",
                         match cfg.theme {
+                            ThemeMode::System => "◐ Auto",
                             ThemeMode::Dark => "☀ Light",
                             ThemeMode::Light => "☾ Dark",
                         },
