@@ -30,7 +30,7 @@ pub struct DiscoveredDevice {
     pub label: String,
 }
 
-/// Commands sent from the GPUI thread to the background MTP worker.
+/// Commands sent from the UI thread to the background MTP worker.
 #[derive(Debug)]
 pub enum WorkerCommand {
     ScanDevices {
@@ -76,7 +76,7 @@ pub enum WorkerCommand {
     Shutdown,
 }
 
-/// Events emitted by the background MTP worker back to the GPUI UI.
+/// Events emitted by the background MTP worker back to the UI thread.
 #[derive(Debug)]
 pub enum WorkerEvent {
     DevicesScanned {
@@ -146,12 +146,35 @@ pub enum WorkerEvent {
     },
 }
 
+type WakeHook = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
+
+#[derive(Clone)]
+struct EventSink {
+    tx: Sender<WorkerEvent>,
+    waker: WakeHook,
+}
+
+impl EventSink {
+    fn send(&self, event: WorkerEvent) -> Result<(), mpsc::SendError<WorkerEvent>> {
+        let res = self.tx.send(event);
+        if res.is_ok() {
+            if let Ok(guard) = self.waker.lock() {
+                if let Some(wake) = guard.as_ref() {
+                    wake();
+                }
+            }
+        }
+        res
+    }
+}
+
 /// Owning handle to the background MTP worker thread.
 pub struct MtpWorkerHandle {
     cmd_tx: Sender<WorkerCommand>,
     event_rx: Receiver<WorkerEvent>,
     queue_paused: Arc<AtomicBool>,
     last_list_cancel: Mutex<Option<CancelToken>>,
+    waker: WakeHook,
     join: Option<JoinHandle<()>>,
 }
 
@@ -160,11 +183,16 @@ impl MtpWorkerHandle {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let queue_paused = Arc::new(AtomicBool::new(false));
+        let waker: WakeHook = Arc::new(Mutex::new(None));
+        let sink = EventSink {
+            tx: event_tx,
+            waker: Arc::clone(&waker),
+        };
 
         let worker_paused = Arc::clone(&queue_paused);
         let join = thread::Builder::new()
             .name("rustymtp-worker".into())
-            .spawn(move || worker_loop(cmd_rx, event_tx, worker_paused))
+            .spawn(move || worker_loop(cmd_rx, sink, worker_paused))
             .expect("spawn MTP worker thread");
 
         let hotplug_tx = cmd_tx.clone();
@@ -177,7 +205,14 @@ impl MtpWorkerHandle {
             event_rx,
             queue_paused,
             last_list_cancel: Mutex::new(None),
+            waker,
             join: Some(join),
+        }
+    }
+
+    pub fn set_waker(&self, f: impl Fn() + Send + Sync + 'static) {
+        if let Ok(mut guard) = self.waker.lock() {
+            *guard = Some(Arc::new(f));
         }
     }
 
@@ -415,7 +450,7 @@ impl ActiveSession {
 fn run_cmd_safely(
     cmd: WorkerCommand,
     session: &mut ActiveSession,
-    event_tx: &Sender<WorkerEvent>,
+    event_tx: &EventSink,
 ) {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         handle_worker_command(cmd, session, event_tx);
@@ -442,7 +477,7 @@ fn transfer_cancel_and_id(req: &TransferRequest) -> (u64, &CancelToken) {
     }
 }
 
-fn emit_transfer_cancelled(job_id: u64, event_tx: &Sender<WorkerEvent>) {
+fn emit_transfer_cancelled(job_id: u64, event_tx: &EventSink) {
     let _ = event_tx.send(WorkerEvent::TransferFinished {
         job_id,
         status: TransferStatus::Cancelled,
@@ -453,7 +488,7 @@ fn emit_transfer_cancelled(job_id: u64, event_tx: &Sender<WorkerEvent>) {
 
 fn cancel_all_pending_transfers(
     pending: &mut VecDeque<TransferRequest>,
-    event_tx: &Sender<WorkerEvent>,
+    event_tx: &EventSink,
 ) {
     while let Some(req) = pending.pop_front() {
         let (job_id, _) = transfer_cancel_and_id(&req);
@@ -463,7 +498,7 @@ fn cancel_all_pending_transfers(
 
 fn purge_cancelled_transfers(
     pending: &mut VecDeque<TransferRequest>,
-    event_tx: &Sender<WorkerEvent>,
+    event_tx: &EventSink,
 ) {
     let total = pending.len();
     for _ in 0..total {
@@ -480,7 +515,7 @@ fn purge_cancelled_transfers(
 
 fn worker_loop(
     cmd_rx: Receiver<WorkerCommand>,
-    event_tx: Sender<WorkerEvent>,
+    event_tx: EventSink,
     queue_paused: Arc<AtomicBool>,
 ) {
     let mut session = ActiveSession::None;
@@ -540,7 +575,7 @@ fn worker_loop(
 fn handle_worker_command(
     cmd: WorkerCommand,
     session: &mut ActiveSession,
-    event_tx: &Sender<WorkerEvent>,
+    event_tx: &EventSink,
 ) {
     match cmd {
         WorkerCommand::Shutdown => {}
@@ -873,7 +908,7 @@ fn handle_worker_command(
 fn finish_live_connect(
     session: &mut ActiveSession,
     transport_res: rusty_mtp::Result<NusbTransport>,
-    event_tx: &Sender<WorkerEvent>,
+    event_tx: &EventSink,
 ) {
     match transport_res {
         Ok(transport) => match block_on(MtpSession::open(transport)) {
@@ -888,7 +923,7 @@ fn finish_live_connect(
     }
 }
 
-fn emit_connected(session: &mut ActiveSession, is_mock: bool, event_tx: &Sender<WorkerEvent>) {
+fn emit_connected(session: &mut ActiveSession, is_mock: bool, event_tx: &EventSink) {
     let device_label = session.device_label();
     match session.storages() {
         Ok(storages) => {
@@ -905,7 +940,7 @@ fn emit_connected(session: &mut ActiveSession, is_mock: bool, event_tx: &Sender<
     }
 }
 
-fn emit_connection_error(err: MtpError, event_tx: &Sender<WorkerEvent>) {
+fn emit_connection_error(err: MtpError, event_tx: &EventSink) {
     let is_interface_busy = matches!(err, MtpError::InterfaceBusy { .. });
     let _ = event_tx.send(WorkerEvent::ConnectionError {
         is_interface_busy,
@@ -933,7 +968,7 @@ impl ProgressTracker {
         }
     }
 
-    fn update(&mut self, file_bytes: u64, force: bool, event_tx: &Sender<WorkerEvent>) {
+    fn update(&mut self, file_bytes: u64, force: bool, event_tx: &EventSink) {
         let now = Instant::now();
         if !force && now.duration_since(self.last_emit) < PROGRESS_INTERVAL {
             return;
@@ -950,7 +985,7 @@ impl ProgressTracker {
         });
     }
 
-    fn finish_file(&mut self, file_bytes: u64, event_tx: &Sender<WorkerEvent>) {
+    fn finish_file(&mut self, file_bytes: u64, event_tx: &EventSink) {
         self.base_bytes = self.base_bytes.saturating_add(file_bytes);
         self.update(0, true, event_tx);
     }
@@ -1059,7 +1094,7 @@ fn handle_upload(
     target_parent: Option<u32>,
     conflict_policy: ConflictPolicy,
     cancel: &CancelToken,
-    event_tx: &Sender<WorkerEvent>,
+    event_tx: &EventSink,
 ) {
     if cancel.is_cancelled() {
         let _ = event_tx.send(WorkerEvent::TransferFinished {
@@ -1140,7 +1175,7 @@ fn upload_recursive(
     conflict_policy: ConflictPolicy,
     cancel: &CancelToken,
     tracker: &mut ProgressTracker,
-    event_tx: &Sender<WorkerEvent>,
+    event_tx: &EventSink,
     siblings_cache: &mut Option<Vec<ObjectEntry>>,
 ) -> rusty_mtp::Result<bool> {
     if cancel.is_cancelled() {
@@ -1346,7 +1381,7 @@ fn handle_download(
     dest_dir: &Path,
     conflict_policy: ConflictPolicy,
     cancel: &CancelToken,
-    event_tx: &Sender<WorkerEvent>,
+    event_tx: &EventSink,
 ) {
     if cancel.is_cancelled() {
         let _ = event_tx.send(WorkerEvent::TransferFinished {
@@ -1445,7 +1480,7 @@ fn download_recursive(
     conflict_policy: ConflictPolicy,
     cancel: &CancelToken,
     tracker: &mut ProgressTracker,
-    event_tx: &Sender<WorkerEvent>,
+    event_tx: &EventSink,
 ) -> rusty_mtp::Result<bool> {
     if cancel.is_cancelled() {
         return Err(MtpError::Cancelled);

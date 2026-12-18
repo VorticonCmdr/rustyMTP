@@ -4,15 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Native GPUI desktop MTP file manager"
+description = "Native Rune desktop MTP file manager"
 
 [[bin]]
 name = "rustymtp"
 path = "src/main.rs"
 
 [dependencies]
-gpui = "0.3"
-gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "e2d54f095d6092765fa4b9c1f06f1d20ca599301" }
 rusty-mtp = { path = "../rusty-mtp", features = ["mock"] }
 pollster = "0.4"
 serde = { version = "1", features = ["derive"] }

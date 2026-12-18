@@ -1,7 +1,4 @@
-use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
-};
+use rune::{Cursor, El, ScrollSpec, TextStyle, col, el, row, text};
 
 use crate::config::ConflictPolicy;
 use crate::fs_source::format_size;
@@ -10,11 +7,7 @@ use crate::transfer::{TransferJob, TransferStatus, format_eta, format_speed};
 use crate::ui::app::RustyMtpApp;
 
 /// Render the collapsible bottom Transfer Queue drawer.
-pub fn render_transfer_drawer(
-    app: &RustyMtpApp,
-    theme: &ThemeColors,
-    cx: &mut Context<RustyMtpApp>,
-) -> AnyElement {
+pub fn render_transfer_drawer(app: &RustyMtpApp, theme: &ThemeColors) -> El {
     let active_count = app
         .transfers
         .iter()
@@ -30,212 +23,215 @@ pub fn render_transfer_drawer(
     });
     let paused = app.queue_paused;
 
-    div()
-        .h(px(188.0))
-        .w_full()
-        .flex()
-        .flex_col()
-        .bg(theme.bg_surface)
-        .border_t_1()
-        .border_color(theme.border_focus)
+    let mut conflict_pills = row().center_y().gap(6.0).child(
+        text("On conflict:")
+            .font(TextStyle::new(11.0, 400.0))
+            .color(theme.text_muted)
+            .nowrap(),
+    );
+    for policy in ConflictPolicy::ALL {
+        let active = app.config.conflict_policy == policy;
+        let key = match policy {
+            ConflictPolicy::Rename => "conflict-rename",
+            ConflictPolicy::Overwrite => "conflict-overwrite",
+            ConflictPolicy::Skip => "conflict-skip",
+            ConflictPolicy::SkipIfSameSize => "conflict-skip-same-size",
+        };
+        conflict_pills = conflict_pills.child(
+            row()
+                .key(key)
+                .label(policy.label())
+                .focusable(true)
+                .px(6.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(if active { theme.accent } else { theme.bg_badge })
+                .hover_fill(if active {
+                    theme.accent_hover
+                } else {
+                    theme.bg_row_hover
+                })
+                .cursor(Cursor::Pointer)
+                .on_press(move |this: &mut RustyMtpApp| {
+                    this.set_conflict_policy(policy);
+                })
+                .child(
+                    text(policy.label())
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(if active {
+                            theme.accent_text
+                        } else {
+                            theme.text_secondary
+                        })
+                        .nowrap()
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    let header_controls = conflict_pills
         .child(
-            // Drawer header
-            div()
-                .h(px(30.0))
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px_2p5()
-                .bg(theme.bg_pane_header)
-                .border_b_1()
-                .border_color(theme.border)
+            row()
+                .key("pause-resume-transfers")
+                .label(if paused { "Resume" } else { "Pause" })
+                .focusable(true)
+                .ml(8.0)
+                .px(8.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(if paused {
+                    theme.warning
+                } else {
+                    theme.bg_badge
+                })
+                .hover_fill(if paused {
+                    theme.warning
+                } else {
+                    theme.bg_row_hover
+                })
+                .cursor(Cursor::Pointer)
+                .on_press(|this: &mut RustyMtpApp| this.toggle_queue_paused())
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.text_primary)
-                                .child(format!(
-                                    "Transfer Queue ({active_count} active / {total_count} total)"
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.text_muted)
-                                .child("On conflict:"),
-                        )
-                        .children(ConflictPolicy::ALL.into_iter().map(|policy| {
-                            let active = app.config.conflict_policy == policy;
-                            let id = match policy {
-                                ConflictPolicy::Rename => "conflict-rename",
-                                ConflictPolicy::Overwrite => "conflict-overwrite",
-                                ConflictPolicy::Skip => "conflict-skip",
-                                ConflictPolicy::SkipIfSameSize => "conflict-skip-same-size",
-                            };
-                            div()
-                                .id(id)
-                                .px_1p5()
-                                .py(px(1.5))
-                                .rounded(px(4.0))
-                                .bg(if active { theme.accent } else { theme.bg_badge })
-                                .text_color(if active {
-                                    theme.accent_text
-                                } else {
-                                    theme.text_secondary
-                                })
-                                .text_size(px(11.0))
-                                .cursor_pointer()
-                                .hover(|s| {
-                                    s.bg(if active {
-                                        theme.accent_hover
-                                    } else {
-                                        theme.bg_row_hover
-                                    })
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_conflict_policy(policy, cx);
-                                }))
-                                .child(policy.label())
-                        }))
-                        .child(
-                            div()
-                                .id("pause-resume-transfers")
-                                .ml_2()
-                                .px_2()
-                                .py(px(1.5))
-                                .rounded(px(4.0))
-                                .bg(if paused {
-                                    theme.warning
-                                } else {
-                                    theme.bg_badge
-                                })
-                                .text_color(if paused {
-                                    theme.accent_text
-                                } else {
-                                    theme.text_primary
-                                })
-                                .text_size(px(11.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(if paused { theme.warning } else { theme.bg_row_hover }))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_queue_paused(cx);
-                                }))
-                                .child(if paused { "▶ Resume" } else { "⏸ Pause" }),
-                        )
-                        .child(
-                            div()
-                                .id("retry-failed-transfers")
-                                .px_2()
-                                .py(px(1.5))
-                                .rounded(px(4.0))
-                                .bg(theme.bg_badge)
-                                .text_color(if has_failed {
-                                    theme.text_primary
-                                } else {
-                                    theme.text_muted
-                                })
-                                .text_size(px(11.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.bg_row_hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.retry_failed_transfers(cx);
-                                }))
-                                .child("Retry Failed"),
-                        )
-                        .child(
-                            div()
-                                .id("clear-finished-transfers")
-                                .px_2()
-                                .py(px(1.5))
-                                .rounded(px(4.0))
-                                .bg(theme.bg_badge)
-                                .text_color(if has_finished {
-                                    theme.text_primary
-                                } else {
-                                    theme.text_muted
-                                })
-                                .text_size(px(11.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.bg_row_hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.clear_finished_transfers(cx);
-                                }))
-                                .child("Clear Done"),
-                        )
-                        .child(
-                            div()
-                                .id("hide-transfer-drawer")
-                                .px_2()
-                                .py(px(1.5))
-                                .rounded(px(4.0))
-                                .bg(theme.bg_badge)
-                                .text_color(theme.text_secondary)
-                                .text_size(px(11.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.bg_row_hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.transfer_drawer_open = false;
-                                    cx.notify();
-                                }))
-                                .child("Hide"),
-                        ),
+                    text(if paused { "▶ Resume" } else { "⏸ Pause" })
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(if paused {
+                            theme.accent_text
+                        } else {
+                            theme.text_primary
+                        })
+                        .nowrap()
+                        .a11y_hidden(),
                 ),
         )
         .child(
-            // Scrollable job rows
-            div()
-                .id("transfer-list-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p_1p5()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(if app.transfers.is_empty() {
-                    div()
-                        .py_6()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child("No transfers yet. Drag files between panes or press F5.")
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .children(
-                            app.transfers
-                                .iter()
-                                .rev()
-                                .map(|job| render_job_row(job, theme, cx)),
-                        )
-                        .into_any_element()
-                }),
+            row()
+                .key("retry-failed-transfers")
+                .label("Retry Failed")
+                .focusable(true)
+                .px(8.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(theme.bg_badge)
+                .hover_fill(theme.bg_row_hover)
+                .cursor(Cursor::Pointer)
+                .on_press(|this: &mut RustyMtpApp| this.retry_failed_transfers())
+                .child(
+                    text("Retry Failed")
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(if has_failed {
+                            theme.text_primary
+                        } else {
+                            theme.text_muted
+                        })
+                        .nowrap()
+                        .a11y_hidden(),
+                ),
         )
-        .into_any_element()
+        .child(
+            row()
+                .key("clear-finished-transfers")
+                .label("Clear Done")
+                .focusable(true)
+                .px(8.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(theme.bg_badge)
+                .hover_fill(theme.bg_row_hover)
+                .cursor(Cursor::Pointer)
+                .on_press(|this: &mut RustyMtpApp| this.clear_finished_transfers())
+                .child(
+                    text("Clear Done")
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(if has_finished {
+                            theme.text_primary
+                        } else {
+                            theme.text_muted
+                        })
+                        .nowrap()
+                        .a11y_hidden(),
+                ),
+        )
+        .child(
+            row()
+                .key("hide-transfer-drawer")
+                .label("Hide")
+                .focusable(true)
+                .px(8.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(theme.bg_badge)
+                .hover_fill(theme.bg_row_hover)
+                .cursor(Cursor::Pointer)
+                .on_press(|this: &mut RustyMtpApp| {
+                    this.transfer_drawer_open = false;
+                })
+                .child(
+                    text("Hide")
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(theme.text_secondary)
+                        .nowrap()
+                        .a11y_hidden(),
+                ),
+        );
+
+    let header = row()
+        .h(30.0)
+        .w_full()
+        .center_y()
+        .justify_between()
+        .px(10.0)
+        .fill(theme.bg_pane_header)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .child(
+            text(format!(
+                "Transfer Queue ({active_count} active / {total_count} total)"
+            ))
+            .font(TextStyle::new(11.5, 600.0))
+            .color(theme.text_primary)
+            .nowrap(),
+        )
+        .child(header_controls);
+
+    let body = if app.transfers.is_empty() {
+        row()
+            .w_full()
+            .py(24.0)
+            .center()
+            .child(
+                text("No transfers yet. Drag files between panes or press F5.")
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(theme.text_muted),
+            )
+    } else {
+        let mut rows = col().w_full().gap(4.0);
+        for job in app.transfers.iter().rev() {
+            rows = rows.child(render_job_row(job, theme));
+        }
+        rows
+    };
+
+    col()
+        .key("transfer-drawer")
+        .h(188.0)
+        .w_full()
+        .fill(theme.bg_surface)
+        .border_sides([1.0, 0.0, 0.0, 0.0], theme.border_focus)
+        .child(header)
+        .child(
+            col()
+                .key("transfer-list-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .padding(6.0)
+                .child(body),
+        )
 }
 
-fn render_job_row(
-    job: &TransferJob,
-    theme: &ThemeColors,
-    cx: &mut Context<RustyMtpApp>,
-) -> AnyElement {
+fn render_job_row(job: &TransferJob, theme: &ThemeColors) -> El {
     let (fraction, status_text, status_color) = match &job.status {
         TransferStatus::Queued => (0.0f32, "Queued".to_owned(), theme.text_muted),
         TransferStatus::InProgress {
@@ -253,14 +249,14 @@ fn render_job_row(
             let eta = format_eta(remaining, *speed_bps)
                 .map(|e| format!(" · {e} left"))
                 .unwrap_or_default();
-            let text = format!(
+            let line = format!(
                 "{} / {} · {}{}",
                 format_size(*bytes_transferred),
                 format_size(total),
                 format_speed(*speed_bps),
                 eta
             );
-            (frac, text, theme.accent)
+            (frac, line, theme.accent)
         }
         TransferStatus::Completed { bytes } => (
             1.0,
@@ -279,122 +275,110 @@ fn render_job_row(
         TransferStatus::Failed { .. } | TransferStatus::Cancelled
     ) && job.retry_template.is_some();
 
-    div()
-        .px_2()
-        .py_1()
-        .rounded(px(4.0))
-        .bg(theme.bg_pane_header)
-        .border_1()
-        .border_color(theme.border)
-        .flex()
-        .flex_col()
-        .gap_1()
+    let mut right_row = row().center_y().gap(8.0).child(
+        text(status_text)
+            .font(TextStyle::new(11.0, 400.0))
+            .color(status_color)
+            .nowrap(),
+    );
+    if is_active {
+        right_row = right_row.child(
+            row()
+                .key(format!("cancel-job-{job_id}"))
+                .label("Cancel")
+                .px(6.0)
+                .py(1.0)
+                .radius(3.0)
+                .fill(theme.bg_badge)
+                .hover_fill(theme.bg_row_hover)
+                .cursor(Cursor::Pointer)
+                .on_press(move |this: &mut RustyMtpApp| this.cancel_transfer(job_id))
+                .child(
+                    text("Cancel")
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(theme.danger)
+                        .a11y_hidden(),
+                ),
+        );
+    } else if can_retry {
+        right_row = right_row.child(
+            row()
+                .key(format!("retry-job-{job_id}"))
+                .label("Retry")
+                .px(6.0)
+                .py(1.0)
+                .radius(3.0)
+                .fill(theme.bg_badge)
+                .hover_fill(theme.bg_row_hover)
+                .cursor(Cursor::Pointer)
+                .on_press(move |this: &mut RustyMtpApp| this.retry_transfer(job_id))
+                .child(
+                    text("Retry")
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(theme.accent)
+                        .a11y_hidden(),
+                ),
+        );
+    }
+
+    let left_row = row()
+        .center_y()
+        .gap(6.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .clip_x()
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
+            row()
+                .px(4.0)
+                .radius(3.0)
+                .fill(theme.bg_badge)
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .px_1()
-                                .flex_shrink_0()
-                                .rounded(px(3.0))
-                                .bg(theme.bg_badge)
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme.text_primary)
-                                .child(job.direction.arrow()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(theme.text_primary)
-                                .truncate()
-                                .child(job.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(11.0))
-                                .text_color(theme.text_muted)
-                                .truncate()
-                                .child(format!("{} → {}", job.source_display, job.dest_display)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_shrink_0()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(status_color)
-                                .whitespace_nowrap()
-                                .child(status_text),
-                        )
-                        .child(if is_active {
-                            div()
-                                .id(SharedString::from(format!("cancel-job-{job_id}")))
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .bg(theme.bg_badge)
-                                .text_size(px(10.5))
-                                .text_color(theme.danger)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.bg_row_hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cancel_transfer(job_id, cx);
-                                }))
-                                .child("Cancel")
-                                .into_any_element()
-                        } else if can_retry {
-                            div()
-                                .id(SharedString::from(format!("retry-job-{job_id}")))
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .bg(theme.bg_badge)
-                                .text_size(px(10.5))
-                                .text_color(theme.accent)
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.bg_row_hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.retry_transfer(job_id, cx);
-                                }))
-                                .child("Retry")
-                                .into_any_element()
-                        } else {
-                            div().into_any_element()
-                        }),
+                    text(job.direction.arrow())
+                        .font(TextStyle::new(11.0, 700.0))
+                        .color(theme.text_primary),
                 ),
         )
         .child(
-            div()
-                .h(px(4.0))
+            text(job.name.clone())
+                .font(TextStyle::new(11.5, 500.0))
+                .color(theme.text_primary)
+                .truncate()
+                .shrink(),
+        )
+        .child(
+            text(format!("{} → {}", job.source_display, job.dest_display))
+                .font(TextStyle::new(11.0, 400.0))
+                .color(theme.text_muted)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        );
+
+    col()
+        .key(format!("xfer-job-{job_id}"))
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .radius(4.0)
+        .fill(theme.bg_pane_header)
+        .border(1.0, theme.border)
+        .gap(4.0)
+        .child(
+            row()
                 .w_full()
-                .rounded(px(2.0))
-                .bg(theme.bg_input)
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .w(gpui::relative(fraction))
-                        .bg(status_color),
-                ),
+                .center_y()
+                .justify_between()
+                .gap(8.0)
+                .child(left_row)
+                .child(right_row),
         )
-        .into_any_element()
+        .child(
+            row()
+                .h(4.0)
+                .w_full()
+                .radius(2.0)
+                .fill(theme.bg_input)
+                .clip_x()
+                .child(el().h_full().w_frac(fraction).fill(status_color)),
+        )
 }

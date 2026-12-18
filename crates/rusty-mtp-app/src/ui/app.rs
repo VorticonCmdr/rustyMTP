@@ -1,13 +1,11 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, mpsc};
 
-use gpui::{
-    AnyElement, AppContext, AsyncApp, ClipboardItem, Context, ExternalPaths, FocusHandle,
-    Focusable, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, Window, actions, div,
-    prelude::FluentBuilder, px, uniform_list,
+use rune::{
+    Align, ColorScheme, Cursor, Cx, DragPayload, El, GrowthSpec, Key, KeyEvent, MenuItem, Phase,
+    PointerPress, PopupItem, PopupMenu, ScrollSpec, Shortcut, TextStyle, Tx, Waker, col, el, row,
+    text,
 };
 use rusty_mtp::CancelToken;
 
@@ -19,96 +17,32 @@ use crate::fs_source::local::{
     create_local_folder, default_start_dir, delete_local_entry, list_local_dir, local_breadcrumbs,
     rename_local_entry, reveal_in_file_manager,
 };
-use crate::fs_source::{FileEntry, SortKey, SortOrder, format_size};
+use crate::fs_source::{FileEntry, FileKind, SortKey, SortOrder, format_size};
 use crate::theme::ThemeColors;
 use crate::transfer::{TransferDirection, TransferJob, TransferRequest, TransferStatus};
-use crate::ui::drag::{DragItem, DragPayload};
+use crate::ui::drag::{DragItem, PaneDragData};
 use crate::ui::icons::render_file_icon;
 use crate::ui::pane::{DeviceCrumb, FilePaneState, InlinePrompt, PaneSide};
 use crate::ui::sidebar::render_sidebar;
-use crate::ui::text_input::{TextInputState, TextKeyAction, render_text_input};
+use crate::ui::text_input::{
+    edit_with_filename_stem_selected, edit_with_text, single_line_field,
+};
 use crate::ui::toolbar::{render_settings_popover, render_toolbar};
 use crate::ui::transfer_drawer::render_transfer_drawer;
-use crate::updater::{CURRENT_VERSION, UpdateStatus, check_latest_release_async, open_release_url};
+use crate::updater::{
+    CURRENT_VERSION, UpdateStatus, check_latest_release_with_wake, open_release_url,
+};
 use crate::worker::{DiscoveredDevice, MtpWorkerHandle, WorkerCommand, WorkerEvent};
 
-actions!(
-    rustymtp,
-    [
-        QuitApp,
-        HideApp,
-        HideOtherApps,
-        CloseWindowAction,
-        MinimizeWindowAction,
-        NewFolderAction,
-        RenameAction,
-        DeleteAction,
-        TransferSelectedAction,
-        SyncSelectedAction,
-        RefreshAction,
-        FilterAction,
-        SelectAllAction,
-        CopyAction,
-        CutAction,
-        PasteAction,
-        ToggleHiddenAction,
-        ToggleSidebarAction,
-        ToggleTransfersAction,
-        ToggleAppearanceAction,
-        ToggleThemeAction,
-        CheckForUpdatesAction,
-        ZoomInAction,
-        ZoomOutAction,
-        ResetScaleAction,
-    ]
-);
-
-#[derive(Debug, Clone)]
-pub struct ContextMenuState {
-    pub pos: Point<Pixels>,
-    pub side: PaneSide,
-    pub target: Option<FileEntry>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeCol {
+    Size,
+    Modified,
+    Kind,
 }
 
-struct TextTooltip {
-    text: SharedString,
-    detail: Option<SharedString>,
-    theme: ThemeColors,
-}
-
-impl Render for TextTooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_2p5()
-            .py_1p5()
-            .max_w(px(460.0))
-            .rounded(px(6.0))
-            .bg(self.theme.bg_popover)
-            .border_1()
-            .border_color(self.theme.border_focus)
-            .shadow_md()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(self.theme.text_primary)
-                    .child(self.text.clone()),
-            )
-            .when_some(self.detail.as_ref(), |el, detail| {
-                el.child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(self.theme.text_muted)
-                        .child(detail.clone()),
-                )
-            })
-    }
-}
-
-fn compute_grid_columns(cfg: &AppConfig, viewport: gpui::Size<Pixels>) -> usize {
-    let mut avail = f32::from(viewport.width) - 24.0;
+fn compute_grid_columns(cfg: &AppConfig, window_width: f32) -> usize {
+    let mut avail = window_width - 24.0;
     if cfg.show_sidebar {
         avail -= 164.0;
     }
@@ -134,30 +68,23 @@ fn trigger_batch_notification(summary: String) {
 #[cfg(not(target_os = "macos"))]
 fn trigger_batch_notification(_summary: String) {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResizeCol {
-    Size,
-    Modified,
-    Kind,
+fn with_shortcut(item: MenuItem<RustyMtpApp>, accel: &str) -> MenuItem<RustyMtpApp> {
+    match accel.parse::<Shortcut>() {
+        Ok(shortcut) => item.key_equivalent(shortcut),
+        Err(_) => item,
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct ColumnDrag {
-    pub col: ResizeCol,
-    pub start_x: f32,
-    pub start_width: f32,
-}
-
-/// Root pure-GPUI application state for `rustyMTP`.
+/// Root Rune application state for `rustyMTP`.
 pub struct RustyMtpApp {
     pub config: AppConfig,
     persist_config: bool,
-    pub focus_handle: FocusHandle,
     pub active_pane: PaneSide,
     pub local_pane: FilePaneState,
     pub device_pane: FilePaneState,
 
     pub worker: MtpWorkerHandle,
+    waker: Option<Waker>,
     pub discovered_devices: Vec<DiscoveredDevice>,
     pub connected_device_label: Option<String>,
     pub is_mock_mode: bool,
@@ -177,10 +104,9 @@ pub struct RustyMtpApp {
     batch_completed_bytes: u64,
 
     pub appearance_open: bool,
-    pub column_menu_pos: Option<Point<Pixels>>,
-    pub context_menu: Option<ContextMenuState>,
-    pub dragging_split: bool,
-    pub dragging_col: Option<ColumnDrag>,
+    pub pane_drop_hover: Option<PaneSide>,
+    pub folder_drop_hover: Option<(PaneSide, String)>,
+    pub split_drag_start_ratio: f32,
     pub status_message: Option<String>,
 
     pub update_status: UpdateStatus,
@@ -196,23 +122,19 @@ impl Drop for RustyMtpApp {
 }
 
 impl RustyMtpApp {
-    pub fn new(
-        start_mock: bool,
-        device_only: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    #[allow(clippy::type_complexity)]
+    pub const SCENES: &'static [(&'static str, fn(&mut Self))] = &[
+        ("default", |_| {}),
+        ("mock-device", Self::apply_mock_scene),
+        ("mock-settings", Self::apply_mock_settings_scene),
+    ];
+
+    pub fn new(start_mock: bool, device_only: bool) -> Self {
         let mut config = AppConfig::load();
         if device_only {
             config.pane_layout = PaneLayout::DeviceOnly;
             config.show_sidebar = true;
         }
-        let focus_handle = cx.focus_handle();
-
-        cx.observe_window_appearance(window, |_, _, cx| {
-            cx.notify();
-        })
-        .detach();
 
         let initial_local_dir = config
             .last_local_path
@@ -230,33 +152,15 @@ impl RustyMtpApp {
         device_pane.sort_order = config.device_sort_order;
 
         let worker = MtpWorkerHandle::spawn();
-
         if start_mock {
             worker.send(WorkerCommand::ConnectMock);
         } else {
             worker.send(WorkerCommand::ScanDevices { auto_connect: true });
         }
 
-        // Poll background worker events without blocking the UI thread.
-        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(40))
-                    .await;
-                let keep_going = this.update(cx, |app, cx| {
-                    app.drain_worker_events(cx);
-                });
-                if keep_going.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
         let mut app = Self {
             config,
             persist_config: !device_only,
-            focus_handle,
             active_pane: if device_only {
                 PaneSide::Device
             } else {
@@ -265,6 +169,7 @@ impl RustyMtpApp {
             local_pane,
             device_pane,
             worker,
+            waker: None,
             discovered_devices: Vec::new(),
             connected_device_label: None,
             is_mock_mode: start_mock,
@@ -281,10 +186,9 @@ impl RustyMtpApp {
             batch_completed_count: 0,
             batch_completed_bytes: 0,
             appearance_open: false,
-            column_menu_pos: None,
-            context_menu: None,
-            dragging_split: false,
-            dragging_col: None,
+            pane_drop_hover: None,
+            folder_drop_hover: None,
+            split_drag_start_ratio: 0.5,
             status_message: Some(if start_mock {
                 "Connecting to mock MTP device...".into()
             } else {
@@ -303,8 +207,351 @@ impl RustyMtpApp {
         app
     }
 
-    fn drain_worker_events(&mut self, cx: &mut Context<Self>) {
-        let mut updated_release = false;
+    pub fn setup(s: &mut Self, waker: Waker) {
+        let worker_wake = Arc::clone(&waker);
+        s.worker.set_waker(move || worker_wake());
+        s.waker = Some(waker);
+    }
+
+    pub fn poll(s: &mut Self, _t: f64, _tx: &mut Tx) -> bool {
+        s.drain_worker_events()
+    }
+
+    pub fn on_placement(s: &mut Self, placement: rune::WindowPlacement, _tx: &mut Tx) -> bool {
+        let scale = (placement.scale as f32).max(1.0);
+        let w = (placement.content_size.0 as f32 / scale).clamp(680.0, 3840.0);
+        let h = (placement.content_size.1 as f32 / scale).clamp(440.0, 2160.0);
+        if (s.config.window_width - w).abs() > 1.0 || (s.config.window_height - h).abs() > 1.0 {
+            s.config.window_width = w;
+            s.config.window_height = h;
+            s.save_config();
+        }
+        false
+    }
+
+    pub fn on_quit(s: &mut Self, _tx: &mut Tx) {
+        s.save_config();
+    }
+
+    pub fn native_menu_items() -> Vec<MenuItem<Self>> {
+        vec![
+            with_shortcut(
+                MenuItem::new("Settings…", |s: &mut Self, _: &mut Tx| {
+                    s.appearance_open = !s.appearance_open;
+                })
+                .id("app-settings")
+                .menu("rustyMTP"),
+                "mod+,",
+            ),
+            MenuItem::new("Check for Updates…", |s: &mut Self, _: &mut Tx| {
+                s.appearance_open = true;
+                s.start_update_check(true);
+            })
+            .id("app-check-updates")
+            .menu("rustyMTP"),
+            with_shortcut(
+                MenuItem::new("Cycle Theme (Auto/Dark/Light)", |s: &mut Self, tx: &mut Tx| {
+                    s.toggle_theme(Some(tx));
+                })
+                .id("app-cycle-theme")
+                .menu("rustyMTP"),
+                "mod+shift+t",
+            ),
+            with_shortcut(
+                MenuItem::new("New Folder", |s: &mut Self, tx: &mut Tx| {
+                    s.start_new_folder(s.active_pane, Some(tx));
+                })
+                .id("file-new-folder")
+                .menu("File"),
+                "mod+n",
+            ),
+            with_shortcut(
+                MenuItem::new("Rename", |s: &mut Self, tx: &mut Tx| {
+                    s.start_rename(s.active_pane, Some(tx));
+                })
+                .id("file-rename")
+                .menu("File"),
+                "f2",
+            ),
+            with_shortcut(
+                MenuItem::new("Delete", |s: &mut Self, _: &mut Tx| {
+                    s.start_delete(s.active_pane);
+                })
+                .id("file-delete")
+                .menu("File"),
+                "mod+backspace",
+            ),
+            MenuItem::separator().menu("File"),
+            with_shortcut(
+                MenuItem::new("Transfer Selected", |s: &mut Self, _: &mut Tx| {
+                    s.transfer_selected_from(s.active_pane);
+                })
+                .id("file-transfer")
+                .menu("File"),
+                "f5",
+            ),
+            with_shortcut(
+                MenuItem::new(
+                    "Sync Folder (Skip Same Size)",
+                    |s: &mut Self, _: &mut Tx| {
+                        s.sync_selected_or_current(s.active_pane);
+                    },
+                )
+                .id("file-sync")
+                .menu("File"),
+                "mod+shift+s",
+            ),
+            MenuItem::separator().menu("File"),
+            with_shortcut(
+                MenuItem::new("Refresh", |s: &mut Self, _: &mut Tx| {
+                    s.refresh_pane(s.active_pane);
+                })
+                .id("file-refresh")
+                .menu("File"),
+                "mod+r",
+            ),
+            with_shortcut(
+                MenuItem::new("Close Window", |_: &mut Self, tx: &mut Tx| {
+                    tx.close_window();
+                })
+                .id("file-close")
+                .menu("File"),
+                "mod+w",
+            ),
+            with_shortcut(
+                MenuItem::new("Select All", |s: &mut Self, _: &mut Tx| {
+                    s.pane_mut(s.active_pane).select_all();
+                })
+                .id("edit-select-all")
+                .menu("Edit"),
+                "mod+a",
+            ),
+            with_shortcut(
+                MenuItem::new("Filter Current Pane", |s: &mut Self, tx: &mut Tx| {
+                    s.open_filter(s.active_pane, Some(tx));
+                })
+                .id("edit-filter")
+                .menu("Edit"),
+                "mod+f",
+            ),
+            with_shortcut(
+                MenuItem::new("Toggle Places Sidebar", |s: &mut Self, _: &mut Tx| {
+                    s.toggle_sidebar();
+                })
+                .id("view-sidebar")
+                .menu("View"),
+                "mod+b",
+            ),
+            with_shortcut(
+                MenuItem::new("Toggle Hidden Files", |s: &mut Self, _: &mut Tx| {
+                    s.toggle_show_hidden();
+                })
+                .id("view-hidden")
+                .menu("View"),
+                "mod+.",
+            ),
+            with_shortcut(
+                MenuItem::new("Toggle Transfer Queue", |s: &mut Self, _: &mut Tx| {
+                    s.transfer_drawer_open = !s.transfer_drawer_open;
+                })
+                .id("view-transfers")
+                .menu("View"),
+                "mod+t",
+            ),
+            MenuItem::separator().menu("View"),
+            with_shortcut(
+                MenuItem::new("Zoom In", |s: &mut Self, _: &mut Tx| {
+                    s.config.zoom_in();
+                    s.save_config();
+                })
+                .id("view-zoom-in")
+                .menu("View"),
+                "mod+=",
+            ),
+            with_shortcut(
+                MenuItem::new("Zoom Out", |s: &mut Self, _: &mut Tx| {
+                    s.config.zoom_out();
+                    s.save_config();
+                })
+                .id("view-zoom-out")
+                .menu("View"),
+                "mod+-",
+            ),
+            with_shortcut(
+                MenuItem::new("Reset Scale", |s: &mut Self, _: &mut Tx| {
+                    s.reset_scale();
+                })
+                .id("view-reset-scale")
+                .menu("View"),
+                "mod+0",
+            ),
+        ]
+    }
+
+    pub fn apply_mock_scene(s: &mut Self) {
+        s.persist_config = false;
+        s.config.pane_layout = PaneLayout::Dual;
+        s.config.show_sidebar = true;
+        s.config.show_mock_device = true;
+        s.connected_device_label = Some("Mock Pixel 9 Pro (MTP)".into());
+        s.is_mock_mode = true;
+        s.connection_busy = false;
+        s.connection_error = None;
+        s.device_pane.storages = vec![rusty_mtp::StorageInfo {
+            storage_id: 0x0001_0001,
+            storage_type: 3,
+            filesystem_type: 2,
+            access_capability: 0,
+            max_capacity: 128_000_000_000,
+            free_space_bytes: 54_200_000_000,
+            free_space_objects: 0,
+            description: "Internal shared storage".into(),
+            volume_label: "Internal".into(),
+        }];
+        s.device_pane.active_storage_id = Some(0x0001_0001);
+        s.device_pane.device_path.clear();
+        s.device_pane.loading = false;
+        s.device_pane.loading_progress = None;
+        s.device_pane.raw_entries = vec![
+            FileEntry {
+                id: "100".into(),
+                handle: Some(100),
+                name: "DCIM".into(),
+                is_folder: true,
+                is_hidden: false,
+                size: 0,
+                modified: Some(1_760_000_000),
+                modified_display: "2026-10-12 09:30".into(),
+                kind: FileKind::Folder,
+                kind_label: "Folder".into(),
+            },
+            FileEntry {
+                id: "101".into(),
+                handle: Some(101),
+                name: "Download".into(),
+                is_folder: true,
+                is_hidden: false,
+                size: 0,
+                modified: Some(1_760_100_000),
+                modified_display: "2026-10-14 18:12".into(),
+                kind: FileKind::Folder,
+                kind_label: "Folder".into(),
+            },
+            FileEntry {
+                id: "102".into(),
+                handle: Some(102),
+                name: "Pictures".into(),
+                is_folder: true,
+                is_hidden: false,
+                size: 0,
+                modified: Some(1_760_200_000),
+                modified_display: "2026-10-15 11:04".into(),
+                kind: FileKind::Folder,
+                kind_label: "Folder".into(),
+            },
+            FileEntry {
+                id: "103".into(),
+                handle: Some(103),
+                name: "Documents".into(),
+                is_folder: true,
+                is_hidden: false,
+                size: 0,
+                modified: Some(1_760_250_000),
+                modified_display: "2026-10-16 08:45".into(),
+                kind: FileKind::Folder,
+                kind_label: "Folder".into(),
+            },
+            FileEntry {
+                id: "200".into(),
+                handle: Some(200),
+                name: "PXL_20261218_mountain_sunrise_panorama_ultra_wide_hdr_edition.jpg".into(),
+                is_folder: false,
+                is_hidden: false,
+                size: 8_420_112,
+                modified: Some(1_765_900_000),
+                modified_display: "2026-12-17 07:15".into(),
+                kind: FileKind::Image,
+                kind_label: "JPEG Image".into(),
+            },
+            FileEntry {
+                id: "201".into(),
+                handle: Some(201),
+                name: "field_recording_studio_session.flac".into(),
+                is_folder: false,
+                is_hidden: false,
+                size: 32_514_000,
+                modified: Some(1_765_910_000),
+                modified_display: "2026-12-17 10:02".into(),
+                kind: FileKind::Audio,
+                kind_label: "FLAC Audio".into(),
+            },
+            FileEntry {
+                id: "202".into(),
+                handle: Some(202),
+                name: "backup_archive_2026.zip".into(),
+                is_folder: false,
+                is_hidden: false,
+                size: 145_800_000,
+                modified: Some(1_765_920_000),
+                modified_display: "2026-12-17 14:20".into(),
+                kind: FileKind::Archive,
+                kind_label: "ZIP Archive".into(),
+            },
+        ];
+        s.device_pane.recompute_visible(&s.config);
+
+        s.local_pane.local_path = PathBuf::from("/Users/demo/Transfer");
+        s.local_pane.error = None;
+        s.local_pane.raw_entries = vec![
+            FileEntry {
+                id: "/Users/demo/Transfer/CameraBackups".into(),
+                handle: None,
+                name: "CameraBackups".into(),
+                is_folder: true,
+                is_hidden: false,
+                size: 0,
+                modified: Some(1_765_800_000),
+                modified_display: "2026-12-16 19:00".into(),
+                kind: FileKind::Folder,
+                kind_label: "Folder".into(),
+            },
+            FileEntry {
+                id: "/Users/demo/Transfer/notes.md".into(),
+                handle: None,
+                name: "notes.md".into(),
+                is_folder: false,
+                is_hidden: false,
+                size: 4_820,
+                modified: Some(1_765_930_000),
+                modified_display: "2026-12-18 09:10".into(),
+                kind: FileKind::Document,
+                kind_label: "Markdown".into(),
+            },
+            FileEntry {
+                id: "/Users/demo/Transfer/trip_highlights_4k.mp4".into(),
+                handle: None,
+                name: "trip_highlights_4k.mp4".into(),
+                is_folder: false,
+                is_hidden: false,
+                size: 412_300_000,
+                modified: Some(1_765_940_000),
+                modified_display: "2026-12-18 11:40".into(),
+                kind: FileKind::Video,
+                kind_label: "MP4 Video".into(),
+            },
+        ];
+        s.local_pane.recompute_visible(&s.config);
+        s.local_pane.select_single(0);
+        s.status_message = Some("Connected: Mock Pixel 9 Pro (MTP)".into());
+    }
+
+    pub fn apply_mock_settings_scene(s: &mut Self) {
+        Self::apply_mock_scene(s);
+        s.appearance_open = true;
+    }
+
+    fn drain_worker_events(&mut self) -> bool {
+        let mut changed = false;
         if let Some(rx) = self.update_rx.as_ref() {
             match rx.try_recv() {
                 Ok(status) => {
@@ -326,7 +573,7 @@ impl RustyMtpApp {
                     }
                     self.update_status = status;
                     self.update_check_manual = false;
-                    updated_release = true;
+                    changed = true;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.update_rx = None;
@@ -337,11 +584,10 @@ impl RustyMtpApp {
 
         let events = self.worker.try_recv_all();
         if events.is_empty() {
-            if updated_release {
-                cx.notify();
-            }
-            return;
+            return changed;
         }
+        changed = true;
+
         for ev in events {
             match ev {
                 WorkerEvent::DevicesScanned { devices } => {
@@ -534,20 +780,20 @@ impl RustyMtpApp {
                     refresh_local,
                     refresh_device,
                 } => {
-                    let upload_target = if let Some(job) = self.transfers.iter_mut().find(|j| j.id == job_id)
-                    {
-                        job.status = status.clone();
-                        match job.retry_template.as_ref() {
-                            Some(TransferRequest::Upload {
-                                target_storage_id,
-                                target_parent,
-                                ..
-                            }) => Some((*target_storage_id, *target_parent)),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    };
+                    let upload_target =
+                        if let Some(job) = self.transfers.iter_mut().find(|j| j.id == job_id) {
+                            job.status = status.clone();
+                            match job.retry_template.as_ref() {
+                                Some(TransferRequest::Upload {
+                                    target_storage_id,
+                                    target_parent,
+                                    ..
+                                }) => Some((*target_storage_id, *target_parent)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
                     if refresh_local {
                         self.load_local_dir(false);
                     }
@@ -583,14 +829,13 @@ impl RustyMtpApp {
                 }
             }
         }
+
         let has_active = self.transfers.iter().any(|j| j.status.is_active());
         if has_active {
             self.batch_had_active = true;
         } else if self.batch_had_active {
             self.batch_had_active = false;
-            if self.batch_completed_count >= 3
-                || self.batch_completed_bytes >= 1024 * 1024
-            {
+            if self.batch_completed_count >= 3 || self.batch_completed_bytes >= 1024 * 1024 {
                 trigger_batch_notification(format!(
                     "Finished {} transfer(s) ({})",
                     self.batch_completed_count,
@@ -600,23 +845,23 @@ impl RustyMtpApp {
             self.batch_completed_count = 0;
             self.batch_completed_bytes = 0;
         }
-        cx.notify();
+        changed
     }
 
-    fn save_config(&self) {
+    pub fn save_config(&self) {
         if self.persist_config {
             self.config.save();
         }
     }
 
-    fn pane(&self, side: PaneSide) -> &FilePaneState {
+    pub fn pane(&self, side: PaneSide) -> &FilePaneState {
         match side {
             PaneSide::Local => &self.local_pane,
             PaneSide::Device => &self.device_pane,
         }
     }
 
-    fn pane_mut(&mut self, side: PaneSide) -> &mut FilePaneState {
+    pub fn pane_mut(&mut self, side: PaneSide) -> &mut FilePaneState {
         match side {
             PaneSide::Local => &mut self.local_pane,
             PaneSide::Device => &mut self.device_pane,
@@ -671,7 +916,7 @@ impl RustyMtpApp {
         });
     }
 
-    pub fn refresh_pane(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+    pub fn refresh_pane(&mut self, side: PaneSide) {
         match side {
             PaneSide::Local => self.load_local_dir(false),
             PaneSide::Device => {
@@ -683,10 +928,9 @@ impl RustyMtpApp {
                 }
             }
         }
-        cx.notify();
     }
 
-    pub fn refresh_both_panes(&mut self, cx: &mut Context<Self>) {
+    pub fn refresh_both_panes(&mut self) {
         self.load_local_dir(false);
         if self.connected_device_label.is_some() {
             self.request_device_dir(true);
@@ -695,13 +939,14 @@ impl RustyMtpApp {
                 .send(WorkerCommand::ScanDevices { auto_connect: true });
         }
         self.status_message = Some("Refreshed".into());
-        cx.notify();
     }
 
-    pub fn navigate_local(&mut self, target: PathBuf, push_back: bool, cx: &mut Context<Self>) {
+    pub fn navigate_local(&mut self, target: PathBuf, push_back: bool, tx: &mut Tx) {
         if target == self.local_pane.local_path {
             return;
         }
+        self.active_pane = PaneSide::Local;
+        self.local_pane.path_edit_active = false;
         if push_back {
             let current = self.local_pane.local_path.clone();
             self.local_pane.local_back.push(current);
@@ -714,10 +959,10 @@ impl RustyMtpApp {
         self.local_pane.anchor_index = None;
         self.load_local_dir(false);
         self.save_config();
-        cx.notify();
+        let _ = tx;
     }
 
-    pub fn navigate_device_shortcut(&mut self, segments: Vec<String>, cx: &mut Context<Self>) {
+    pub fn navigate_device_shortcut(&mut self, segments: Vec<String>) {
         let Some(storage_id) = self.device_pane.active_storage_id else {
             return;
         };
@@ -731,15 +976,10 @@ impl RustyMtpApp {
             storage_id,
             segments,
         });
-        cx.notify();
     }
 
-    fn navigate_device(
-        &mut self,
-        new_path: Vec<DeviceCrumb>,
-        push_back: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn navigate_device(&mut self, new_path: Vec<DeviceCrumb>, push_back: bool) {
+        self.active_pane = PaneSide::Device;
         if push_back {
             let current = self.device_pane.device_path.clone();
             self.device_pane.device_back.push(current);
@@ -750,10 +990,9 @@ impl RustyMtpApp {
         self.device_pane.cursor_index = None;
         self.device_pane.anchor_index = None;
         self.request_device_dir(false);
-        cx.notify();
     }
 
-    fn select_storage(&mut self, storage_id: u32, cx: &mut Context<Self>) {
+    fn select_storage(&mut self, storage_id: u32) {
         if self.device_pane.active_storage_id == Some(storage_id) {
             return;
         }
@@ -763,74 +1002,74 @@ impl RustyMtpApp {
         self.device_pane.device_forward.clear();
         self.device_pane.selected_ids.clear();
         self.request_device_dir(false);
-        cx.notify();
     }
 
-    fn go_back(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+    fn go_back(&mut self, side: PaneSide, tx: &mut Tx) {
         match side {
             PaneSide::Local => {
                 if let Some(prev) = self.local_pane.local_back.pop() {
                     let cur = self.local_pane.local_path.clone();
                     self.local_pane.local_forward.push(cur);
-                    self.navigate_local(prev, false, cx);
+                    self.navigate_local(prev, false, tx);
                 }
             }
             PaneSide::Device => {
                 if let Some(prev) = self.device_pane.device_back.pop() {
                     let cur = self.device_pane.device_path.clone();
                     self.device_pane.device_forward.push(cur);
-                    self.navigate_device(prev, false, cx);
+                    self.navigate_device(prev, false);
                 }
             }
         }
     }
 
-    fn go_forward(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+    fn go_forward(&mut self, side: PaneSide, tx: &mut Tx) {
         match side {
             PaneSide::Local => {
                 if let Some(next) = self.local_pane.local_forward.pop() {
                     let cur = self.local_pane.local_path.clone();
                     self.local_pane.local_back.push(cur);
-                    self.navigate_local(next, false, cx);
+                    self.navigate_local(next, false, tx);
                 }
             }
             PaneSide::Device => {
                 if let Some(next) = self.device_pane.device_forward.pop() {
                     let cur = self.device_pane.device_path.clone();
                     self.device_pane.device_back.push(cur);
-                    self.navigate_device(next, false, cx);
+                    self.navigate_device(next, false);
                 }
             }
         }
     }
 
-    fn go_up(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+    fn go_up(&mut self, side: PaneSide, tx: &mut Tx) {
         match side {
             PaneSide::Local => {
                 if let Some(parent) = self.local_pane.local_path.parent().map(PathBuf::from) {
-                    self.navigate_local(parent, true, cx);
+                    self.navigate_local(parent, true, tx);
                 }
             }
             PaneSide::Device => {
                 if !self.device_pane.device_path.is_empty() {
                     let mut next = self.device_pane.device_path.clone();
                     next.pop();
-                    self.navigate_device(next, true, cx);
+                    self.navigate_device(next, true);
                 }
             }
         }
     }
 
-    fn open_entry(&mut self, side: PaneSide, entry: &FileEntry, cx: &mut Context<Self>) {
+    fn open_entry(&mut self, side: PaneSide, entry: &FileEntry, tx: &mut Tx) {
         match side {
             PaneSide::Local => {
                 let path = PathBuf::from(&entry.id);
                 if entry.is_folder {
-                    self.navigate_local(path, true, cx);
+                    self.navigate_local(path, true, tx);
                 } else {
-                    reveal_in_file_manager(&path);
+                    if tx.reveal_path(&path).is_err() {
+                        reveal_in_file_manager(&path);
+                    }
                     self.status_message = Some(format!("Revealed '{}' in Finder", entry.name));
-                    cx.notify();
                 }
             }
             PaneSide::Device => {
@@ -840,7 +1079,7 @@ impl RustyMtpApp {
                         name: entry.name.clone(),
                         handle: entry.handle,
                     });
-                    self.navigate_device(next, true, cx);
+                    self.navigate_device(next, true);
                 } else {
                     let item = DragItem {
                         id: entry.id.clone(),
@@ -849,13 +1088,25 @@ impl RustyMtpApp {
                         is_folder: entry.is_folder,
                         size: entry.size,
                     };
-                    self.enqueue_transfers(PaneSide::Device, vec![item], cx);
+                    self.enqueue_transfers(PaneSide::Device, vec![item]);
                 }
             }
         }
     }
 
-    fn open_cursor_entry(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+    fn open_entry_by_id(&mut self, side: PaneSide, id: &str, tx: &mut Tx) {
+        let entry = self
+            .pane(side)
+            .visible_entries
+            .iter()
+            .find(|e| e.id == id)
+            .cloned();
+        if let Some(entry) = entry {
+            self.open_entry(side, &entry, tx);
+        }
+    }
+
+    fn open_cursor_entry(&mut self, side: PaneSide, tx: &mut Tx) {
         let entry = {
             let pane = self.pane(side);
             pane.cursor_index
@@ -863,11 +1114,11 @@ impl RustyMtpApp {
                 .cloned()
         };
         if let Some(entry) = entry {
-            self.open_entry(side, &entry, cx);
+            self.open_entry(side, &entry, tx);
         }
     }
 
-    fn set_sort(&mut self, side: PaneSide, key: SortKey, cx: &mut Context<Self>) {
+    fn set_sort(&mut self, side: PaneSide, key: SortKey) {
         let (next_key, next_order) = {
             let pane = self.pane_mut(side);
             if pane.sort_key == key {
@@ -891,7 +1142,6 @@ impl RustyMtpApp {
         let cfg = self.config.clone();
         self.pane_mut(side).recompute_visible(&cfg);
         self.save_config();
-        cx.notify();
     }
 
     // --- Transfers ---
@@ -910,21 +1160,44 @@ impl RustyMtpApp {
             .collect()
     }
 
-    pub fn transfer_selected_from(&mut self, from_side: PaneSide, cx: &mut Context<Self>) {
-        let items = self.selected_drag_items(from_side);
+    pub fn drag_payload_for(&self, side: PaneSide, id: &str) -> Option<DragPayload> {
+        let pane = self.pane(side);
+        let clicked = pane.visible_entries.iter().find(|e| e.id == id)?;
+        let items = if pane.selected_ids.contains(&clicked.id) {
+            self.selected_drag_items(side)
+        } else {
+            vec![DragItem {
+                id: clicked.id.clone(),
+                handle: clicked.handle,
+                name: clicked.name.clone(),
+                is_folder: clicked.is_folder,
+                size: clicked.size,
+            }]
+        };
         if items.is_empty() {
-            return;
+            return None;
         }
-        self.enqueue_transfers(from_side, items, cx);
+        Some(DragPayload::new(PaneDragData {
+            source_side: side,
+            items,
+        }))
     }
 
-    fn enqueue_transfers(
-        &mut self,
-        from_side: PaneSide,
-        items: Vec<DragItem>,
-        cx: &mut Context<Self>,
-    ) {
-        self.enqueue_transfers_with_options(from_side, items, None, None, self.config.conflict_policy, cx);
+    pub fn transfer_selected_from(&mut self, from_side: PaneSide) {
+        let items = self.selected_drag_items(from_side);
+        if !items.is_empty() {
+            self.enqueue_transfers(from_side, items);
+        }
+    }
+
+    fn enqueue_transfers(&mut self, from_side: PaneSide, items: Vec<DragItem>) {
+        self.enqueue_transfers_with_options(
+            from_side,
+            items,
+            None,
+            None,
+            self.config.conflict_policy,
+        );
     }
 
     fn enqueue_transfers_with_options(
@@ -934,18 +1207,17 @@ impl RustyMtpApp {
         target_local_override: Option<PathBuf>,
         target_device_override: Option<Option<u32>>,
         policy: ConflictPolicy,
-        cx: &mut Context<Self>,
     ) {
         if items.is_empty() {
             return;
         }
         let Some(storage_id) = self.device_pane.active_storage_id else {
             self.status_message = Some("Connect an MTP device first to transfer files".into());
-            cx.notify();
             return;
         };
 
-        let device_parent = target_device_override.unwrap_or_else(|| self.device_pane.current_device_parent());
+        let device_parent =
+            target_device_override.unwrap_or_else(|| self.device_pane.current_device_parent());
         let mut device_dest_label = self.device_pane.path_string();
         if let Some(Some(override_handle)) = target_device_override {
             if let Some(folder) = self
@@ -962,7 +1234,8 @@ impl RustyMtpApp {
                 device_dest_label = format!("{device_dest_label}{sep}{}", folder.name);
             }
         }
-        let local_dest_dir = target_local_override.unwrap_or_else(|| self.local_pane.local_path.clone());
+        let local_dest_dir =
+            target_local_override.unwrap_or_else(|| self.local_pane.local_path.clone());
         let local_dest_label = local_dest_dir.to_string_lossy().into_owned();
 
         let mut queued_count = 0usize;
@@ -1043,14 +1316,12 @@ impl RustyMtpApp {
             self.transfer_drawer_open = true;
             self.status_message = Some(format!("Queued {queued_count} transfer(s)"));
         }
-        cx.notify();
     }
 
     fn enqueue_external_uploads(
         &mut self,
         paths: &[PathBuf],
         target_parent: Option<Option<u32>>,
-        cx: &mut Context<Self>,
     ) {
         let items: Vec<DragItem> = paths
             .iter()
@@ -1072,11 +1343,10 @@ impl RustyMtpApp {
             None,
             target_parent,
             self.config.conflict_policy,
-            cx,
         );
     }
 
-    pub fn sync_selected_or_current(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+    pub fn sync_selected_or_current(&mut self, side: PaneSide) {
         let mut items = self.selected_drag_items(side);
         if items.is_empty() {
             items = self
@@ -1098,11 +1368,10 @@ impl RustyMtpApp {
             None,
             None,
             ConflictPolicy::SkipIfSameSize,
-            cx,
         );
     }
 
-    pub fn toggle_queue_paused(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_queue_paused(&mut self) {
         self.queue_paused = !self.queue_paused;
         self.worker.set_queue_paused(self.queue_paused);
         self.status_message = Some(if self.queue_paused {
@@ -1110,10 +1379,9 @@ impl RustyMtpApp {
         } else {
             "Transfer queue resumed".into()
         });
-        cx.notify();
     }
 
-    pub fn retry_transfer(&mut self, job_id: u64, cx: &mut Context<Self>) {
+    pub fn retry_transfer(&mut self, job_id: u64) {
         let Some(idx) = self.transfers.iter().position(|j| j.id == job_id) else {
             return;
         };
@@ -1127,10 +1395,9 @@ impl RustyMtpApp {
         self.transfers[idx].cancel_token = cancel;
         self.worker.send(WorkerCommand::Transfer(req));
         self.status_message = Some("Retrying transfer...".into());
-        cx.notify();
     }
 
-    pub fn retry_failed_transfers(&mut self, cx: &mut Context<Self>) {
+    pub fn retry_failed_transfers(&mut self) {
         let ids: Vec<u64> = self
             .transfers
             .iter()
@@ -1142,44 +1409,37 @@ impl RustyMtpApp {
             })
             .map(|j| j.id)
             .collect();
-        if ids.is_empty() {
-            return;
-        }
         for id in ids {
-            self.retry_transfer(id, cx);
+            self.retry_transfer(id);
         }
     }
 
-    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_sidebar(&mut self) {
         self.config.show_sidebar = !self.config.show_sidebar;
         self.save_config();
-        cx.notify();
     }
 
-    pub fn cancel_transfer(&mut self, job_id: u64, cx: &mut Context<Self>) {
+    pub fn cancel_transfer(&mut self, job_id: u64) {
         if let Some(job) = self.transfers.iter_mut().find(|j| j.id == job_id) {
             job.cancel_token.cancel();
             if matches!(job.status, TransferStatus::Queued) {
                 job.status = TransferStatus::Cancelled;
             }
-            cx.notify();
         }
     }
 
-    pub fn clear_finished_transfers(&mut self, cx: &mut Context<Self>) {
+    pub fn clear_finished_transfers(&mut self) {
         self.transfers.retain(|j| j.status.is_active());
-        cx.notify();
     }
 
-    pub fn set_conflict_policy(&mut self, policy: ConflictPolicy, cx: &mut Context<Self>) {
+    pub fn set_conflict_policy(&mut self, policy: ConflictPolicy) {
         self.config.conflict_policy = policy;
         self.save_config();
-        cx.notify();
     }
 
-    // --- Toolbar & appearance actions ---
+    // --- Toolbar & settings actions ---
 
-    pub fn set_pane_layout(&mut self, layout: PaneLayout, cx: &mut Context<Self>) {
+    pub fn set_pane_layout(&mut self, layout: PaneLayout) {
         self.config.pane_layout = layout;
         match layout {
             PaneLayout::LocalOnly => self.active_pane = PaneSide::Local,
@@ -1187,56 +1447,55 @@ impl RustyMtpApp {
             PaneLayout::Dual => {}
         }
         self.save_config();
-        cx.notify();
     }
 
-    pub fn toggle_swap_panes(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_swap_panes(&mut self) {
         self.config.swapped = !self.config.swapped;
         self.save_config();
-        cx.notify();
     }
 
-    pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+    pub fn set_view_mode(&mut self, mode: ViewMode) {
         self.config.view_mode = mode;
         self.save_config();
-        cx.notify();
     }
 
-    pub fn toggle_show_hidden(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_show_hidden(&mut self) {
         self.config.show_hidden = !self.config.show_hidden;
         let cfg = self.config.clone();
         self.local_pane.recompute_visible(&cfg);
         self.device_pane.recompute_visible(&cfg);
         self.save_config();
-        cx.notify();
     }
 
-    pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.config.theme = match self.config.theme {
+    pub fn toggle_theme(&mut self, tx: Option<&mut Tx>) {
+        let next = match self.config.theme {
             ThemeMode::System => ThemeMode::Dark,
             ThemeMode::Dark => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::System,
         };
-        self.save_config();
-        cx.notify();
+        self.set_theme_mode(next);
+        if let Some(tx) = tx {
+            tx.set_color_scheme(match next {
+                ThemeMode::System => ColorScheme::System,
+                ThemeMode::Dark => ColorScheme::Dark,
+                ThemeMode::Light => ColorScheme::Light,
+            });
+        }
     }
 
-    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
+    pub fn set_theme_mode(&mut self, mode: ThemeMode) {
         self.config.theme = mode;
         self.save_config();
-        cx.notify();
     }
 
-    pub fn toggle_show_mock_device(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_show_mock_device(&mut self) {
         self.config.show_mock_device = !self.config.show_mock_device;
         self.save_config();
-        cx.notify();
     }
 
-    pub fn toggle_check_updates_on_startup(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_check_updates_on_startup(&mut self) {
         self.config.check_updates_on_startup = !self.config.check_updates_on_startup;
         self.save_config();
-        cx.notify();
     }
 
     pub fn start_update_check(&mut self, manual: bool) {
@@ -1245,90 +1504,104 @@ impl RustyMtpApp {
         }
         self.update_status = UpdateStatus::Checking;
         self.update_check_manual = manual;
-        self.update_rx = Some(check_latest_release_async());
+        self.update_rx = Some(check_latest_release_with_wake(self.waker.clone()));
     }
 
-    pub fn open_available_update(&self) {
+    pub fn open_available_update(&self, tx: &mut Tx) {
         if let UpdateStatus::Available { url, .. } = &self.update_status {
-            open_release_url(url);
+            if tx.open_url(url).is_err() {
+                open_release_url(url);
+            }
         }
     }
 
-    pub fn apply_density_preset(&mut self, preset: DensityPreset, cx: &mut Context<Self>) {
+    pub fn apply_density_preset(&mut self, preset: DensityPreset) {
         self.config.apply_preset(preset);
         self.save_config();
-        cx.notify();
     }
 
-    pub fn adjust_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+    pub fn adjust_font_size(&mut self, delta: f32) {
         self.config.font_size += delta;
         self.config.clamp();
         self.save_config();
-        cx.notify();
     }
 
-    pub fn adjust_list_icon_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+    pub fn adjust_list_icon_size(&mut self, delta: f32) {
         self.config.list_icon_size += delta;
         self.config.clamp();
         self.save_config();
-        cx.notify();
     }
 
-    pub fn adjust_grid_icon_size(&mut self, delta: f32, cx: &mut Context<Self>) {
+    pub fn adjust_grid_icon_size(&mut self, delta: f32) {
         self.config.grid_icon_size += delta;
         self.config.clamp();
         self.save_config();
-        cx.notify();
     }
 
-    pub fn reset_scale(&mut self, cx: &mut Context<Self>) {
+    pub fn reset_scale(&mut self) {
         self.config.reset_scale();
         self.save_config();
-        cx.notify();
     }
 
-    pub fn toggle_col_size(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_col_size(&mut self) {
         self.config.columns.size = !self.config.columns.size;
         self.save_config();
-        cx.notify();
     }
 
-    pub fn toggle_col_modified(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_col_modified(&mut self) {
         self.config.columns.modified = !self.config.columns.modified;
         self.save_config();
-        cx.notify();
     }
 
-    pub fn toggle_col_kind(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_col_kind(&mut self) {
         self.config.columns.kind = !self.config.columns.kind;
         self.save_config();
-        cx.notify();
     }
 
-    pub fn reset_column_widths(&mut self, cx: &mut Context<Self>) {
+    pub fn reset_column_widths(&mut self) {
         self.config.column_widths = ColumnWidths::default();
         self.save_config();
-        cx.notify();
     }
 
-    pub fn toggle_folders_first(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_folders_first(&mut self) {
         self.config.folders_first = !self.config.folders_first;
         let cfg = self.config.clone();
         self.local_pane.recompute_visible(&cfg);
         self.device_pane.recompute_visible(&cfg);
         self.save_config();
-        cx.notify();
     }
 
-    pub fn toggle_mono_numbers(&mut self, cx: &mut Context<Self>) {
+    pub fn toggle_mono_numbers(&mut self) {
         self.config.mono_numbers = !self.config.mono_numbers;
         self.save_config();
-        cx.notify();
     }
 
     // --- Inline prompts & mutations ---
 
-    fn start_new_folder(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+    fn input_key(side: PaneSide, suffix: &'static str) -> &'static str {
+        match (side, suffix) {
+            (PaneSide::Local, "filter") => "loc-filter-input",
+            (PaneSide::Device, "filter") => "dev-filter-input",
+            (PaneSide::Local, "path") => "loc-path-input",
+            (PaneSide::Local, "mkdir") => "loc-mkdir-input",
+            (PaneSide::Device, "mkdir") => "dev-mkdir-input",
+            (PaneSide::Local, "rename") => "loc-rename-input",
+            (PaneSide::Device, "rename") => "dev-rename-input",
+            _ => "path-input",
+        }
+    }
+
+    fn open_filter(&mut self, side: PaneSide, tx: Option<&mut Tx>) {
+        self.active_pane = side;
+        let pane = self.pane_mut(side);
+        pane.filter_active = true;
+        pane.path_edit_active = false;
+        if let Some(tx) = tx {
+            tx.focus_when_shown(Self::input_key(side, "filter"), true);
+        }
+    }
+
+    fn start_new_folder(&mut self, side: PaneSide, tx: Option<&mut Tx>) {
         self.active_pane = side;
         if side == PaneSide::Device && self.connected_device_label.is_none() {
             return;
@@ -1337,12 +1610,14 @@ impl RustyMtpApp {
         pane.filter_active = false;
         pane.path_edit_active = false;
         pane.inline_prompt = InlinePrompt::NewFolder {
-            input: TextInputState::default(),
+            input: edit_with_text("", false),
         };
-        cx.notify();
+        if let Some(tx) = tx {
+            tx.focus_when_shown(Self::input_key(side, "mkdir"), true);
+        }
     }
 
-    fn start_rename(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+    fn start_rename(&mut self, side: PaneSide, tx: Option<&mut Tx>) {
         self.active_pane = side;
         let selected = {
             let pane = self.pane(side);
@@ -1357,12 +1632,14 @@ impl RustyMtpApp {
         pane.inline_prompt = InlinePrompt::Rename {
             target_id: entry.id,
             target_handle: entry.handle,
-            input: TextInputState::with_filename_stem_selected(entry.name),
+            input: edit_with_filename_stem_selected(entry.name),
         };
-        cx.notify();
+        if let Some(tx) = tx {
+            tx.focus_when_shown(Self::input_key(side, "rename"), true);
+        }
     }
 
-    fn start_delete(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+    fn start_delete(&mut self, side: PaneSide) {
         self.active_pane = side;
         let targets: Vec<(String, Option<u32>, String)> = self
             .pane(side)
@@ -1377,11 +1654,13 @@ impl RustyMtpApp {
         pane.filter_active = false;
         pane.path_edit_active = false;
         pane.inline_prompt = InlinePrompt::ConfirmDelete { targets };
-        cx.notify();
     }
 
-    fn confirm_inline_prompt(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+    fn confirm_inline_prompt(&mut self, side: PaneSide, tx: Option<&mut Tx>) {
         let prompt = std::mem::take(&mut self.pane_mut(side).inline_prompt);
+        if let Some(tx) = tx {
+            tx.blur();
+        }
         match prompt {
             InlinePrompt::None => {}
             InlinePrompt::NewFolder { input } => {
@@ -1410,7 +1689,6 @@ impl RustyMtpApp {
                         }
                     }
                 }
-                cx.notify();
             }
             InlinePrompt::Rename {
                 target_id,
@@ -1422,15 +1700,13 @@ impl RustyMtpApp {
                     return;
                 }
                 match side {
-                    PaneSide::Local => {
-                        match rename_local_entry(&PathBuf::from(&target_id), &new_name) {
-                            Ok(_) => {
-                                self.status_message = Some(format!("Renamed to '{new_name}'"));
-                                self.load_local_dir(false);
-                            }
-                            Err(err) => self.local_pane.error = Some(err),
+                    PaneSide::Local => match rename_local_entry(&PathBuf::from(&target_id), &new_name) {
+                        Ok(_) => {
+                            self.status_message = Some(format!("Renamed to '{new_name}'"));
+                            self.load_local_dir(false);
                         }
-                    }
+                        Err(err) => self.local_pane.error = Some(err),
+                    },
                     PaneSide::Device => {
                         if let (Some(handle), Some(storage_id)) =
                             (target_handle, self.device_pane.active_storage_id)
@@ -1445,7 +1721,6 @@ impl RustyMtpApp {
                         }
                     }
                 }
-                cx.notify();
             }
             InlinePrompt::ConfirmDelete { targets } => match side {
                 PaneSide::Local => {
@@ -1463,7 +1738,6 @@ impl RustyMtpApp {
                         self.status_message = Some(format!("Deleted {count} item(s)"));
                     }
                     self.load_local_dir(false);
-                    cx.notify();
                 }
                 PaneSide::Device => {
                     if let Some(storage_id) = self.device_pane.active_storage_id {
@@ -1475,126 +1749,91 @@ impl RustyMtpApp {
                             parent,
                         });
                     }
-                    cx.notify();
                 }
             },
         }
     }
 
-    fn cancel_inline_prompt(&mut self, side: PaneSide, cx: &mut Context<Self>) {
+    fn cancel_inline_prompt(&mut self, side: PaneSide, tx: Option<&mut Tx>) {
         self.pane_mut(side).inline_prompt = InlinePrompt::None;
-        cx.notify();
+        if let Some(tx) = tx {
+            tx.blur();
+        }
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
-        let cmd = mods.platform || mods.control;
-        let side = self.active_pane;
-
-        // 1. Inline prompt / filter / path input text capture
-        if self.pane(side).has_active_text_input() {
-            let paste = if cmd && key == "v" {
-                cx.read_from_clipboard().and_then(|item| item.text())
-            } else {
-                None
-            };
-            let cfg = self.config.clone();
-            let action = {
-                let pane = self.pane_mut(side);
-                if pane.filter_active {
-                    let act = pane.filter_input.handle_key_down(event, paste.as_deref());
-                    if act == TextKeyAction::Edited {
-                        pane.recompute_visible(&cfg);
-                    }
-                    act
-                } else if pane.path_edit_active {
-                    pane.path_edit_input.handle_key_down(event, paste.as_deref())
-                } else {
-                    match &mut pane.inline_prompt {
-                        InlinePrompt::NewFolder { input } | InlinePrompt::Rename { input, .. } => {
-                            input.handle_key_down(event, paste.as_deref())
-                        }
-                        _ => TextKeyAction::Noop,
-                    }
-                }
-            };
-
-            match action {
-                TextKeyAction::Cancel => {
-                    let cfg = self.config.clone();
-                    let pane = self.pane_mut(side);
-                    let was_filter = pane.filter_active;
-                    pane.filter_active = false;
-                    pane.path_edit_active = false;
-                    pane.inline_prompt = InlinePrompt::None;
-                    if was_filter && !pane.filter_input.text.is_empty() {
-                        pane.filter_input.clear();
-                        pane.recompute_visible(&cfg);
-                    }
-                    cx.notify();
-                }
-                TextKeyAction::Submit => {
-                    if self.pane(side).path_edit_active {
-                        let raw = self.pane(side).path_edit_input.text.trim().to_owned();
-                        self.pane_mut(side).path_edit_active = false;
-                        if side == PaneSide::Local && !raw.is_empty() {
-                            let target = PathBuf::from(&raw);
-                            if target.is_dir() {
-                                self.navigate_local(target, true, cx);
-                            } else {
-                                self.local_pane.error = Some(format!("Directory not found: {raw}"));
-                                cx.notify();
-                            }
-                        } else {
-                            cx.notify();
-                        }
-                    } else if self.pane(side).filter_active {
-                        self.pane_mut(side).filter_active = false;
-                        cx.notify();
-                    } else {
-                        self.confirm_inline_prompt(side, cx);
-                    }
-                }
-                TextKeyAction::Copy(text) | TextKeyAction::Cut(text) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    cx.notify();
-                }
-                TextKeyAction::Edited | TextKeyAction::Noop => {
-                    cx.notify();
-                }
-            }
+    fn submit_local_path_edit(&mut self, tx: &mut Tx) {
+        let raw = self.local_pane.path_edit_input.text.trim().to_owned();
+        self.local_pane.path_edit_active = false;
+        tx.blur();
+        if raw.is_empty() {
             return;
         }
+        let target = PathBuf::from(&raw);
+        if target.is_dir() {
+            self.navigate_local(target, true, tx);
+        } else {
+            self.local_pane.error = Some(format!("Directory not found: {raw}"));
+        }
+    }
 
-        // 2. Delete confirmation dialog shortcuts
-        if matches!(self.pane(side).inline_prompt, InlinePrompt::ConfirmDelete { .. }) {
-            match key {
-                "enter" => {
-                    self.confirm_inline_prompt(side, cx);
-                    return;
+    fn cancel_active_text_inputs(&mut self, side: PaneSide, tx: &mut Tx) {
+        let cfg = self.config.clone();
+        let pane = self.pane_mut(side);
+        let was_filter = pane.filter_active;
+        pane.filter_active = false;
+        pane.path_edit_active = false;
+        pane.inline_prompt = InlinePrompt::None;
+        if was_filter && !pane.filter_input.text.is_empty() {
+            pane.filter_input.clear();
+            pane.recompute_visible(&cfg);
+        }
+        tx.blur();
+    }
+
+    pub fn on_key(s: &mut Self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let side = s.active_pane;
+        let cmd = ev.mods.cmd;
+        let shift = ev.mods.shift;
+        let alt = ev.mods.alt;
+
+        if s.pane(side).has_active_text_input() && ev.key == Key::Escape {
+            s.cancel_active_text_inputs(side, tx);
+            return true;
+        }
+
+        if tx.text_focused() {
+            return false;
+        }
+
+        if matches!(s.pane(side).inline_prompt, InlinePrompt::ConfirmDelete { .. }) {
+            match ev.key {
+                Key::Enter => {
+                    s.confirm_inline_prompt(side, Some(tx));
+                    return true;
                 }
-                "escape" => {
-                    self.cancel_inline_prompt(side, cx);
-                    return;
+                Key::Escape => {
+                    s.cancel_inline_prompt(side, Some(tx));
+                    return true;
                 }
-                _ => return,
+                _ => return false,
             }
         }
 
-        // 3. Global & navigation shortcuts
-        match key {
-            "q" if cmd => cx.quit(),
-            "escape" => {
-                if self.context_menu.is_some() {
-                    self.context_menu = None;
-                } else if self.column_menu_pos.is_some() {
-                    self.column_menu_pos = None;
-                } else if self.appearance_open {
-                    self.appearance_open = false;
+        match &ev.key {
+            Key::Command('q') => {
+                tx.quit();
+                true
+            }
+            Key::Command('w') => {
+                tx.close_window();
+                true
+            }
+            Key::Escape => {
+                if s.appearance_open {
+                    s.appearance_open = false;
                 } else {
-                    let cfg = self.config.clone();
-                    let pane = self.pane_mut(side);
+                    let cfg = s.config.clone();
+                    let pane = s.pane_mut(side);
                     if !pane.filter_input.text.is_empty() {
                         pane.filter_input.clear();
                         pane.recompute_visible(&cfg);
@@ -1602,323 +1841,632 @@ impl RustyMtpApp {
                         pane.clear_selection();
                     }
                 }
-                cx.notify();
+                true
             }
-            "tab" => {
-                if self.config.pane_layout == PaneLayout::Dual {
-                    self.active_pane = match self.active_pane {
+            Key::Tab => {
+                if s.config.pane_layout == PaneLayout::Dual {
+                    s.active_pane = match s.active_pane {
                         PaneSide::Local => PaneSide::Device,
                         PaneSide::Device => PaneSide::Local,
                     };
-                    cx.notify();
+                    true
+                } else {
+                    false
                 }
             }
-            "f5" => self.transfer_selected_from(side, cx),
-            "c" if cmd && mods.shift => self.transfer_selected_from(side, cx),
-            "up" if cmd => self.go_up(side, cx),
-            "up" => {
-                self.pane_mut(side).move_cursor(-1, mods.shift);
-                cx.notify();
+            Key::Function(5) => {
+                s.transfer_selected_from(side);
+                true
             }
-            "down" => {
-                self.pane_mut(side).move_cursor(1, mods.shift);
-                cx.notify();
+            Key::Function(2) => {
+                s.start_rename(side, Some(tx));
+                true
             }
-            "enter" => self.open_cursor_entry(side, cx),
-            "backspace" if cmd => self.start_delete(side, cx),
-            "backspace" => self.go_up(side, cx),
-            "[" if cmd => self.go_back(side, cx),
-            "]" if cmd => self.go_forward(side, cx),
-            "l" if cmd && side == PaneSide::Local => {
-                let current = self.local_pane.local_path.to_string_lossy().into_owned();
-                self.local_pane.path_edit_input.set_text(current);
-                self.local_pane.path_edit_input.select_all();
-                self.local_pane.path_edit_active = true;
-                self.local_pane.filter_active = false;
-                cx.notify();
+            Key::Up if cmd => {
+                s.go_up(side, tx);
+                true
             }
-            _ => {}
+            Key::Up => {
+                if let Some(row_key) = s.pane_mut(side).move_cursor(-1, shift) {
+                    tx.scroll_into_view(row_key);
+                }
+                true
+            }
+            Key::Down => {
+                if let Some(row_key) = s.pane_mut(side).move_cursor(1, shift) {
+                    tx.scroll_into_view(row_key);
+                }
+                true
+            }
+            Key::Enter => {
+                s.open_cursor_entry(side, tx);
+                true
+            }
+            Key::Backspace if cmd => {
+                s.start_delete(side);
+                true
+            }
+            Key::Backspace => {
+                s.go_up(side, tx);
+                true
+            }
+            Key::Command('[') => {
+                s.go_back(side, tx);
+                true
+            }
+            Key::Command(']') => {
+                s.go_forward(side, tx);
+                true
+            }
+            Key::Command('l') if side == PaneSide::Local => {
+                let current = s.local_pane.local_path.to_string_lossy().into_owned();
+                s.local_pane.path_edit_input = edit_with_text(current, true);
+                s.local_pane.path_edit_active = true;
+                s.local_pane.filter_active = false;
+                tx.focus_when_shown(Self::input_key(PaneSide::Local, "path"), true);
+                true
+            }
+            Key::Command('f') => {
+                s.open_filter(side, Some(tx));
+                true
+            }
+            Key::Command('n') => {
+                s.start_new_folder(side, Some(tx));
+                true
+            }
+            Key::Command('c') if shift => {
+                s.transfer_selected_from(side);
+                true
+            }
+            Key::Command('s') if shift => {
+                s.sync_selected_or_current(side);
+                true
+            }
+            Key::Command('c') => {
+                let names: Vec<String> = s
+                    .pane(side)
+                    .selected_entries()
+                    .into_iter()
+                    .map(|e| e.name.clone())
+                    .collect();
+                if !names.is_empty() {
+                    tx.copy(names.join("\n"));
+                    s.status_message = Some(format!("Copied {} filename(s)", names.len()));
+                    true
+                } else {
+                    false
+                }
+            }
+            Key::Command('a') => {
+                s.pane_mut(side).select_all();
+                true
+            }
+            Key::Command('r') => {
+                s.refresh_pane(side);
+                true
+            }
+            Key::Command('.') => {
+                s.toggle_show_hidden();
+                true
+            }
+            Key::Command('b') => {
+                s.toggle_sidebar();
+                true
+            }
+            Key::Command('s') if alt => {
+                s.toggle_sidebar();
+                true
+            }
+            Key::Command('t') if shift => {
+                s.toggle_theme(Some(tx));
+                true
+            }
+            Key::Command('t') => {
+                s.transfer_drawer_open = !s.transfer_drawer_open;
+                true
+            }
+            Key::Command(',') => {
+                s.appearance_open = !s.appearance_open;
+                true
+            }
+            Key::Command('=' | '+') => {
+                s.config.zoom_in();
+                s.save_config();
+                true
+            }
+            Key::Command('-') => {
+                s.config.zoom_out();
+                s.save_config();
+                true
+            }
+            Key::Command('0') => {
+                s.reset_scale();
+                true
+            }
+            _ => false,
         }
     }
 
-    fn handle_select_all_action(&mut self, _: &SelectAllAction, _: &mut Window, cx: &mut Context<Self>) {
-        let side = self.active_pane;
-        if self.pane(side).has_active_text_input() {
-            let pane = self.pane_mut(side);
-            if pane.filter_active {
-                pane.filter_input.select_all();
-            } else if pane.path_edit_active {
-                pane.path_edit_input.select_all();
-            } else if let InlinePrompt::NewFolder { input } | InlinePrompt::Rename { input, .. } =
-                &mut pane.inline_prompt
-            {
-                input.select_all();
+    // --- Context Menu Builders ---
+
+    fn open_column_menu(&self, press: PointerPress, tx: &mut Tx) {
+        let cols = self.config.columns;
+        let menu = PopupMenu::new()
+            .item(PopupItem::new("col-name", "Name").checked(true).enabled(false))
+            .item(PopupItem::new("col-size", "Size").checked(cols.size))
+            .item(PopupItem::new("col-modified", "Date Modified").checked(cols.modified))
+            .item(PopupItem::new("col-kind", "Kind").checked(cols.kind))
+            .separator()
+            .item(PopupItem::new("col-reset", "Reset Column Widths"));
+
+        tx.popup_menu(menu, press, |this: &mut Self, picked, _| {
+            match picked {
+                Some("col-size") => this.toggle_col_size(),
+                Some("col-modified") => this.toggle_col_modified(),
+                Some("col-kind") => this.toggle_col_kind(),
+                Some("col-reset") => this.reset_column_widths(),
+                _ => {}
             }
-        } else {
-            self.pane_mut(side).select_all();
-        }
-        cx.notify();
+        });
     }
 
-    fn handle_copy_action(&mut self, _: &CopyAction, _: &mut Window, cx: &mut Context<Self>) {
-        let side = self.active_pane;
-        if self.pane(side).has_active_text_input() {
-            let pane = self.pane(side);
-            let selected = if pane.filter_active {
-                pane.filter_input.selected_text()
-            } else if pane.path_edit_active {
-                pane.path_edit_input.selected_text()
-            } else if let InlinePrompt::NewFolder { input } | InlinePrompt::Rename { input, .. } =
-                &pane.inline_prompt
-            {
-                input.selected_text()
-            } else {
-                None
-            };
-            if let Some(text) = selected {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
-            return;
+    fn open_entry_context_menu(
+        &mut self,
+        side: PaneSide,
+        entry_id: String,
+        press: PointerPress,
+        tx: &mut Tx,
+    ) {
+        self.active_pane = side;
+        self.appearance_open = false;
+        if !self.pane(side).selected_ids.contains(&entry_id) {
+            self.pane_mut(side).select_by_id(&entry_id, false, false);
         }
-        let names: Vec<String> = self
+        let Some(target) = self
             .pane(side)
-            .selected_entries()
-            .into_iter()
-            .map(|e| e.name.clone())
-            .collect();
-        if !names.is_empty() {
-            cx.write_to_clipboard(ClipboardItem::new_string(names.join("\n")));
-            self.status_message = Some(format!("Copied {} filename(s)", names.len()));
-            cx.notify();
-        }
-    }
-
-    fn handle_cut_action(&mut self, _: &CutAction, _: &mut Window, cx: &mut Context<Self>) {
-        let side = self.active_pane;
-        if self.pane(side).has_active_text_input() {
-            let cfg = self.config.clone();
-            let pane = self.pane_mut(side);
-            let cut = if pane.filter_active {
-                let c = pane.filter_input.cut_selection();
-                pane.recompute_visible(&cfg);
-                c
-            } else if pane.path_edit_active {
-                pane.path_edit_input.cut_selection()
-            } else if let InlinePrompt::NewFolder { input } | InlinePrompt::Rename { input, .. } =
-                &mut pane.inline_prompt
-            {
-                input.cut_selection()
-            } else {
-                None
-            };
-            if let Some(text) = cut {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                cx.notify();
-            }
-        }
-    }
-
-    fn handle_paste_action(&mut self, _: &PasteAction, _: &mut Window, cx: &mut Context<Self>) {
-        let side = self.active_pane;
-        if !self.pane(side).has_active_text_input() {
-            return;
-        }
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            .visible_entries
+            .iter()
+            .find(|e| e.id == entry_id)
+            .cloned()
+        else {
             return;
         };
-        let clean = text.replace(['\r', '\n'], "");
-        let cfg = self.config.clone();
-        let pane = self.pane_mut(side);
-        if pane.filter_active {
-            pane.filter_input.insert_str(&clean);
-            pane.recompute_visible(&cfg);
-        } else if pane.path_edit_active {
-            pane.path_edit_input.insert_str(&clean);
-        } else if let InlinePrompt::NewFolder { input } | InlinePrompt::Rename { input, .. } =
-            &mut pane.inline_prompt
-        {
-            input.insert_str(&clean);
-        }
-        cx.notify();
-    }
 
-    fn handle_delete_action(&mut self, _: &DeleteAction, _: &mut Window, cx: &mut Context<Self>) {
-        let side = self.active_pane;
-        if self.pane(side).has_active_text_input() {
-            let cfg = self.config.clone();
-            let pane = self.pane_mut(side);
-            if pane.filter_active {
-                pane.filter_input.backspace_to_start();
-                pane.recompute_visible(&cfg);
-            } else if pane.path_edit_active {
-                pane.path_edit_input.backspace_to_start();
-            } else if let InlinePrompt::NewFolder { input } | InlinePrompt::Rename { input, .. } =
-                &mut pane.inline_prompt
-            {
-                input.backspace_to_start();
+        let has_device = self.connected_device_label.is_some();
+        let can_mutate = side == PaneSide::Local || has_device;
+        let sel_count = self.pane(side).selected_ids.len().max(1);
+
+        let open_label = if target.is_folder {
+            "Open Folder"
+        } else if side == PaneSide::Local {
+            "Reveal in Finder"
+        } else {
+            "Download to Mac"
+        };
+        let transfer_label = match side {
+            PaneSide::Local => format!("Send to Device ({sel_count}) →"),
+            PaneSide::Device => format!("← Copy to Mac ({sel_count})"),
+        };
+
+        let mut menu = PopupMenu::new()
+            .item(PopupItem::new("open", open_label))
+            .item(PopupItem::new("transfer", transfer_label).enabled(has_device));
+        if target.is_folder {
+            menu = menu.item(
+                PopupItem::new("sync", "Sync Folder (Skip Same Size)").enabled(has_device),
+            );
+        }
+        menu = menu
+            .separator()
+            .item(PopupItem::new("rename", "Rename…").enabled(can_mutate))
+            .item(
+                PopupItem::new("delete", format!("Delete ({sel_count})…"))
+                    .enabled(can_mutate)
+                    .destructive(true),
+            )
+            .separator()
+            .item(PopupItem::new("copy-name", "Copy Name"))
+            .item(PopupItem::new("copy-path", "Copy Path"));
+        if side == PaneSide::Local {
+            menu = menu.item(PopupItem::new("reveal", "Reveal in Finder"));
+        }
+
+        let target_path = match side {
+            PaneSide::Local => target.id.clone(),
+            PaneSide::Device => {
+                let base = self.device_pane.path_string();
+                if base.ends_with('/') {
+                    format!("{base}{}", target.name)
+                } else {
+                    format!("{base}/{}", target.name)
+                }
             }
-            cx.notify();
-            return;
-        }
-        self.start_delete(side, cx);
+        };
+
+        tx.popup_menu(menu, press, move |this: &mut Self, picked, tx| {
+            match picked {
+                Some("open") => this.open_entry(side, &target, tx),
+                Some("transfer") if has_device => this.transfer_selected_from(side),
+                Some("sync") if has_device => this.sync_selected_or_current(side),
+                Some("rename") if can_mutate => this.start_rename(side, Some(tx)),
+                Some("delete") if can_mutate => this.start_delete(side),
+                Some("copy-name") => {
+                    tx.copy(target.name.clone());
+                    this.status_message = Some(format!("Copied '{}'", target.name));
+                }
+                Some("copy-path") => {
+                    tx.copy(target_path.clone());
+                    this.status_message = Some("Copied path".into());
+                }
+                Some("reveal") if side == PaneSide::Local => {
+                    let p = PathBuf::from(&target.id);
+                    if tx.reveal_path(&p).is_err() {
+                        reveal_in_file_manager(&p);
+                    }
+                }
+                _ => {}
+            }
+        });
     }
 
-    // --- Pane Rendering ---
+    fn open_empty_context_menu(&mut self, side: PaneSide, press: PointerPress, tx: &mut Tx) {
+        self.active_pane = side;
+        self.appearance_open = false;
+        let has_device = self.connected_device_label.is_some();
+        let can_mutate = side == PaneSide::Local || has_device;
+        let hidden_label = if self.config.show_hidden {
+            "Hide Dotfiles"
+        } else {
+            "Show Hidden Files"
+        };
 
-    fn render_pane(
-        &self,
-        side: PaneSide,
-        grid_cols: usize,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        let mut menu = PopupMenu::new()
+            .item(PopupItem::new("new-folder", "New Folder…").enabled(can_mutate))
+            .item(PopupItem::new("refresh", "Refresh"))
+            .item(PopupItem::new("select-all", "Select All"))
+            .item(PopupItem::new("toggle-hidden", hidden_label))
+            .item(PopupItem::new("sync", "Sync Current Folder (Skip Same Size)").enabled(has_device));
+        if side == PaneSide::Local {
+            menu = menu
+                .separator()
+                .item(PopupItem::new("reveal-dir", "Reveal Folder in Finder"));
+        }
+
+        let local_dir = self.local_pane.local_path.clone();
+        tx.popup_menu(menu, press, move |this: &mut Self, picked, tx| {
+            match picked {
+                Some("new-folder") if can_mutate => this.start_new_folder(side, Some(tx)),
+                Some("refresh") => this.refresh_pane(side),
+                Some("select-all") => this.pane_mut(side).select_all(),
+                Some("toggle-hidden") => this.toggle_show_hidden(),
+                Some("sync") if has_device => this.sync_selected_or_current(side),
+                Some("reveal-dir")
+                    if side == PaneSide::Local && tx.reveal_path(&local_dir).is_err() =>
+                {
+                    reveal_in_file_manager(&local_dir);
+                }
+                _ => {}
+            }
+        });
+    }
+
+    // --- View Helpers ---
+
+    pub fn view(s: &Self, cx: &mut Cx<Self>) -> El {
+        let dark = cx.system_dark();
+        let theme = ThemeColors::for_mode(s.config.theme, dark);
+        let (vw, vh) = cx.window_size();
+        let grid_cols = compute_grid_columns(&s.config, vw);
+
+        let workspace = match s.config.pane_layout {
+            PaneLayout::LocalOnly => s.render_pane(PaneSide::Local, grid_cols, &theme),
+            PaneLayout::DeviceOnly => s.render_pane(PaneSide::Device, grid_cols, &theme),
+            PaneLayout::Dual => {
+                let (left_side, right_side) = if s.config.swapped {
+                    (PaneSide::Device, PaneSide::Local)
+                } else {
+                    (PaneSide::Local, PaneSide::Device)
+                };
+                let left_ratio = s.config.split_ratio.clamp(0.2, 0.8);
+                let right_ratio = (1.0 - left_ratio).max(0.2);
+
+                row()
+                    .key("dual-split")
+                    .w_full()
+                    .h_full()
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .child(
+                        col()
+                            .grow(left_ratio)
+                            .min_w(0.0)
+                            .h_full()
+                            .min_h(0.0)
+                            .child(s.render_pane(left_side, grid_cols, &theme)),
+                    )
+                    .child(
+                        row()
+                            .key("split-sash")
+                            .w(6.0)
+                            .h_full()
+                            .center()
+                            .hover_fill(theme.bg_row_hover)
+                            .cursor(Cursor::ResizeColumn)
+                            .on_drag(|this: &mut Self, drag, _| match drag.phase {
+                                Phase::Down => {
+                                    this.split_drag_start_ratio = this.config.split_ratio;
+                                }
+                                Phase::Move | Phase::Up => {
+                                    let win_w = this.config.window_width.max(320.0);
+                                    let sidebar_w =
+                                        if this.config.show_sidebar { 164.0 } else { 0.0 };
+                                    let avail = (win_w - sidebar_w).max(320.0);
+                                    let next = this.split_drag_start_ratio + (drag.dx / avail);
+                                    this.config.split_ratio = next.clamp(0.2, 0.8);
+                                    if drag.phase == Phase::Up {
+                                        this.save_config();
+                                    }
+                                }
+                            })
+                            .child(
+                                el().w(1.5)
+                                    .h(32.0)
+                                    .radius(1.0)
+                                    .fill(theme.divider),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .grow(right_ratio)
+                            .min_w(0.0)
+                            .h_full()
+                            .min_h(0.0)
+                            .child(s.render_pane(right_side, grid_cols, &theme)),
+                    )
+            }
+        };
+
+        let mut root = col()
+            .key("root-window")
+            .w_full()
+            .h_full()
+            .fill(theme.bg_window)
+            .child(render_toolbar(s, &theme));
+
+        if let UpdateStatus::Available { latest, .. } = &s.update_status {
+            if !s.update_banner_dismissed {
+                root = root.child(
+                    row()
+                        .key("update-banner")
+                        .w_full()
+                        .px(12.0)
+                        .py(4.0)
+                        .fill(theme.bg_pane_header)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+                        .center_y()
+                        .justify_between()
+                        .gap(8.0)
+                        .child(
+                            text(format!(
+                                "Update available: rustyMTP {latest} (current: v{CURRENT_VERSION})"
+                            ))
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(theme.text_primary),
+                        )
+                        .child(
+                            row()
+                                .center_y()
+                                .gap(6.0)
+                                .child(
+                                    row()
+                                        .key("banner-download-update")
+                                        .label("Download update")
+                                        .px(8.0)
+                                        .py(2.0)
+                                        .radius(4.0)
+                                        .fill(theme.accent)
+                                        .hover_fill(theme.accent_hover)
+                                        .cursor(Cursor::Pointer)
+                                        .on_press(|this: &mut Self, tx: &mut Tx| {
+                                            this.open_available_update(tx);
+                                        })
+                                        .child(
+                                            text("Download ↗")
+                                                .font(TextStyle::new(11.0, 400.0))
+                                                .color(theme.accent_text)
+                                                .a11y_hidden(),
+                                        ),
+                                )
+                                .child(
+                                    row()
+                                        .key("banner-dismiss-update")
+                                        .label("Dismiss update banner")
+                                        .px(6.0)
+                                        .py(2.0)
+                                        .radius(4.0)
+                                        .hover_fill(theme.bg_row_hover)
+                                        .cursor(Cursor::Pointer)
+                                        .on_press(|this: &mut Self| {
+                                            this.update_banner_dismissed = true;
+                                        })
+                                        .child(
+                                            text("✕")
+                                                .font(TextStyle::new(11.0, 400.0))
+                                                .color(theme.text_secondary)
+                                                .a11y_hidden(),
+                                        ),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let mut body_row = row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .padding(6.0)
+            .gap(6.0);
+        if s.config.show_sidebar {
+            body_row = body_row.child(render_sidebar(s, &theme));
+        }
+        body_row = body_row.child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .h_full()
+                .child(workspace),
+        );
+        root = root.child(body_row);
+
+        if s.transfer_drawer_open {
+            root = root.child(render_transfer_drawer(s, &theme));
+        }
+
+        root = root.child(s.render_status_bar(&theme));
+
+        if s.appearance_open {
+            let max_h = (vh - 56.0).max(260.0);
+            root = root
+                .child(
+                    el().key("settings-backdrop")
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .on_background_press(|this: &mut Self| {
+                            this.appearance_open = false;
+                        }),
+                )
+                .child(
+                    col()
+                        .pin(None, Some(40.0), Some(10.0), None)
+                        .child(render_settings_popover(s, max_h, &theme)),
+                );
+        }
+
+        root
+    }
+
+    fn render_pane(&self, side: PaneSide, grid_cols: usize, theme: &ThemeColors) -> El {
         let pane = self.pane(side);
         let is_active = self.active_pane == side;
-        let cfg = &self.config;
-        let border_col = if is_active {
+        let is_drop_hover = self.pane_drop_hover == Some(side);
+        let border_col = if is_drop_hover {
+            theme.accent
+        } else if is_active {
             theme.border_focus
         } else {
             theme.border
         };
-        let drop_accent = theme.accent;
+        let border_w = if is_drop_hover { 2.0 } else { 1.0 };
 
-        div()
-            .id(match side {
+        let mut container = col()
+            .key(match side {
                 PaneSide::Local => "pane-local",
                 PaneSide::Device => "pane-device",
             })
-            .size_full()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .bg(theme.bg_surface)
-            .border_1()
-            .border_color(border_col)
-            .rounded(px(6.0))
-            .overflow_hidden()
-            .drag_over::<DragPayload>(move |style, payload: &DragPayload, _, _| {
-                if payload.source_side != side {
-                    style.border_color(drop_accent).border_2()
-                } else {
-                    style
-                }
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .fill(theme.bg_surface)
+            .border(border_w, border_col)
+            .border_layout()
+            .radius(6.0)
+            .clip_soft(0.0)
+            .on_background_press(move |this: &mut Self, _: &mut Tx| {
+                this.active_pane = side;
+                this.appearance_open = false;
             })
-            .on_drop(cx.listener(move |this, payload: &DragPayload, _, cx| {
-                if payload.source_side != side {
-                    this.enqueue_transfers(payload.source_side, payload.items.clone(), cx);
+            .accepts_payload(move |_: &Self, payload| {
+                payload
+                    .downcast_ref::<PaneDragData>()
+                    .is_some_and(|p| p.source_side != side)
+            })
+            .on_payload_hover(move |this: &mut Self, hover, _| {
+                let is_over = !matches!(hover.phase(), rune::PayloadHoverPhase::Leave);
+                this.pane_drop_hover = is_over.then_some(side);
+            })
+            .on_payload_drop_as(move |this: &mut Self, data: &PaneDragData, _, _| {
+                this.pane_drop_hover = None;
+                this.folder_drop_hover = None;
+                if data.source_side != side {
+                    this.enqueue_transfers(data.source_side, data.items.clone());
                 }
-            }))
-            .when(side == PaneSide::Device, |el| {
-                el.drag_over::<ExternalPaths>(move |style, _, _, _| {
-                    style.border_color(drop_accent).border_2()
+            });
+
+        if side == PaneSide::Device {
+            container = container
+                .on_drop_hover(|this: &mut Self, over, _| {
+                    this.pane_drop_hover = over.then_some(PaneSide::Device);
                 })
-                .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                    this.enqueue_external_uploads(&paths.0, None, cx);
-                }))
-            })
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.active_pane = side;
-                    this.appearance_open = false;
-                    this.column_menu_pos = None;
-                    this.context_menu = None;
-                    window.focus(&this.focus_handle, cx);
-                    cx.notify();
-                }),
-            )
-            .child(self.render_pane_header(side, is_active, theme, cx))
-            .when(side == PaneSide::Device, |el| {
-                el.child(self.render_device_bar(theme, cx))
-            })
-            .when_some(
-                (side == PaneSide::Device && self.connection_busy)
-                    .then(|| self.render_busy_banner(theme, cx)),
-                |el, banner| el.child(banner),
-            )
-            .when_some(
-                (side == PaneSide::Device && !self.connection_busy)
-                    .then(|| {
-                        self.connection_error
-                            .as_ref()
-                            .map(|err| self.render_connection_error_banner(err, theme, cx))
-                    })
-                    .flatten(),
-                |el, banner| el.child(banner),
-            )
-            .when(
-                side == PaneSide::Device
-                    && self.connected_device_label.is_some()
-                    && self.device_pane.storages.is_empty(),
-                |el| el.child(self.render_lock_screen_banner(theme, cx)),
-            )
-            .when(pane.filter_active || !pane.filter_input.text.is_empty(), |el| {
-                el.child(self.render_filter_bar(side, theme, cx))
-            })
-            .when(!matches!(pane.inline_prompt, InlinePrompt::None), |el| {
-                el.child(self.render_inline_prompt(side, theme, cx))
-            })
-            .when_some(pane.error.as_ref(), |el, err| {
-                el.child(
-                    div()
-                        .px_2p5()
-                        .py_1()
-                        .bg(theme.bg_pane_header)
-                        .border_b_1()
-                        .border_color(theme.danger)
-                        .text_size(px(11.5))
-                        .text_color(theme.danger)
-                        .child(err.clone()),
-                )
-            })
-            .when(
-                cfg.view_mode == ViewMode::List
-                    && (side == PaneSide::Local || self.connected_device_label.is_some()),
-                |el| el.child(self.render_list_header(side, theme, cx)),
-            )
-            .child(self.render_pane_body(side, is_active, grid_cols, theme, cx))
-            .into_any_element()
+                .on_drop_files(|this: &mut Self, files, _| {
+                    this.pane_drop_hover = None;
+                    this.folder_drop_hover = None;
+                    this.enqueue_external_uploads(files, None);
+                });
+        }
+
+        container = container.child(self.render_pane_header(side, is_active, theme));
+
+        if side == PaneSide::Device {
+            container = container.child(self.render_device_bar(theme));
+            if self.connection_busy {
+                container = container.child(self.render_busy_banner(theme));
+            } else if let Some(err) = self.connection_error.as_ref() {
+                container = container.child(self.render_connection_error_banner(err, theme));
+            }
+            if self.connected_device_label.is_some() && self.device_pane.storages.is_empty() {
+                container = container.child(self.render_lock_screen_banner(theme));
+            }
+        }
+
+        if pane.filter_active || !pane.filter_input.text.is_empty() {
+            container = container.child(self.render_filter_bar(side, theme));
+        }
+
+        if !matches!(pane.inline_prompt, InlinePrompt::None) {
+            container = container.child(self.render_inline_prompt(side, theme));
+        }
+
+        if let Some(err) = pane.error.as_ref() {
+            container = container.child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(4.0)
+                    .fill(theme.bg_pane_header)
+                    .border_sides([0.0, 0.0, 1.0, 0.0], theme.danger)
+                    .child(
+                        text(err.clone())
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(theme.danger)
+                            .truncate()
+                            .w_full(),
+                    ),
+            );
+        }
+
+        if self.config.view_mode == ViewMode::List
+            && (side == PaneSide::Local || self.connected_device_label.is_some())
+        {
+            container = container.child(self.render_list_header(side, theme));
+        }
+
+        container.child(self.render_pane_body(side, is_active, grid_cols, theme))
     }
 
-    fn render_pane_header(
-        &self,
-        side: PaneSide,
-        is_active: bool,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_pane_header(&self, side: PaneSide, is_active: bool, theme: &ThemeColors) -> El {
         let pane = self.pane(side);
         let id_prefix = match side {
             PaneSide::Local => "loc",
             PaneSide::Device => "dev",
         };
-
         let title_label = match side {
             PaneSide::Local => "Mac".to_owned(),
             PaneSide::Device => self
                 .connected_device_label
                 .clone()
                 .unwrap_or_else(|| "Device (Disconnected)".to_owned()),
-        };
-
-        let breadcrumbs_or_input: AnyElement = if pane.path_edit_active {
-            div()
-                .flex_1()
-                .min_w_0()
-                .px_2()
-                .py(px(3.0))
-                .rounded(px(4.0))
-                .bg(theme.bg_input)
-                .border_1()
-                .border_color(theme.border_focus)
-                .text_size(px(11.5))
-                .flex()
-                .items_center()
-                .child(render_text_input(&pane.path_edit_input, "/path/to/folder", theme))
-                .into_any_element()
-        } else {
-            self.render_breadcrumbs(side, theme, cx)
         };
 
         let has_one_selected = pane.selected_ids.len() == 1;
@@ -1930,242 +2478,252 @@ impl RustyMtpApp {
         };
         let can_mutate = side == PaneSide::Local || self.connected_device_label.is_some();
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_2()
-            .py_1p5()
-            .bg(theme.bg_pane_header)
-            .border_b_1()
-            .border_color(theme.border)
+        let top_row = row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(4.0)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_1()
+                row()
+                    .center_y()
+                    .gap(6.0)
+                    .shrink()
+                    .min_w(0.0)
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .min_w_0()
+                        row()
+                            .px(6.0)
+                            .py(1.5)
+                            .radius(4.0)
+                            .fill(if is_active {
+                                theme.accent
+                            } else {
+                                theme.bg_badge
+                            })
+                            .shrink()
+                            .min_w(0.0)
                             .child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.5))
-                                    .rounded(px(4.0))
-                                    .bg(if is_active {
-                                        theme.accent
-                                    } else {
-                                        theme.bg_badge
-                                    })
-                                    .text_color(if is_active {
+                                text(title_label)
+                                    .font(TextStyle::new(11.0, 600.0))
+                                    .color(if is_active {
                                         theme.accent_text
                                     } else {
                                         theme.text_secondary
                                     })
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(title_label),
-                            )
-                            .child(
-                                nav_icon_btn(
-                                    SharedString::from(format!("{id_prefix}-back")),
-                                    "←",
-                                    pane.can_go_back(),
-                                    theme,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.go_back(side, cx);
-                                })),
-                            )
-                            .child(
-                                nav_icon_btn(
-                                    SharedString::from(format!("{id_prefix}-fwd")),
-                                    "→",
-                                    pane.can_go_forward(),
-                                    theme,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.go_forward(side, cx);
-                                })),
-                            )
-                            .child(
-                                nav_icon_btn(
-                                    SharedString::from(format!("{id_prefix}-up")),
-                                    "↑",
-                                    pane.can_go_up(),
-                                    theme,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.go_up(side, cx);
-                                })),
+                                    .truncate(),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                small_action_btn(
-                                    SharedString::from(format!("{id_prefix}-xfer")),
-                                    transfer_label,
-                                    can_transfer,
-                                    theme,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.transfer_selected_from(side, cx);
-                                })),
-                            )
-                            .child(
-                                small_action_btn(
-                                    SharedString::from(format!("{id_prefix}-filter")),
-                                    "Filter",
-                                    true,
-                                    theme,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let p = this.pane_mut(side);
-                                    p.filter_active = !p.filter_active;
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                small_action_btn(
-                                    SharedString::from(format!("{id_prefix}-mkdir")),
-                                    "+ Folder",
-                                    can_mutate,
-                                    theme,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.start_new_folder(side, cx);
-                                })),
-                            )
-                            .child(
-                                small_action_btn(
-                                    SharedString::from(format!("{id_prefix}-ren")),
-                                    "Rename",
-                                    has_one_selected && can_mutate,
-                                    theme,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.start_rename(side, cx);
-                                })),
-                            )
-                            .child(
-                                small_action_btn(
-                                    SharedString::from(format!("{id_prefix}-del")),
-                                    "Delete",
-                                    has_any_selected && can_mutate,
-                                    theme,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.start_delete(side, cx);
-                                })),
-                            ),
-                    ),
+                    .child(nav_icon_btn(
+                        format!("{id_prefix}-back"),
+                        "←",
+                        pane.can_go_back(),
+                        theme,
+                        move |this, tx| this.go_back(side, tx),
+                    ))
+                    .child(nav_icon_btn(
+                        format!("{id_prefix}-fwd"),
+                        "→",
+                        pane.can_go_forward(),
+                        theme,
+                        move |this, tx| this.go_forward(side, tx),
+                    ))
+                    .child(nav_icon_btn(
+                        format!("{id_prefix}-up"),
+                        "↑",
+                        pane.can_go_up(),
+                        theme,
+                        move |this, tx| this.go_up(side, tx),
+                    )),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .min_w_0()
-                    .child(breadcrumbs_or_input)
-                    .when(side == PaneSide::Local, |el| {
-                        el.child(
-                            small_action_btn(
-                                SharedString::from(format!("{id_prefix}-edit-path")),
-                                if pane.path_edit_active { "Done" } else { "✎" },
-                                true,
-                                theme,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.local_pane.path_edit_active {
-                                    this.local_pane.path_edit_active = false;
-                                } else {
-                                    let current =
-                                        this.local_pane.local_path.to_string_lossy().into_owned();
-                                    this.local_pane.path_edit_input.set_text(current);
-                                    this.local_pane.path_edit_input.select_all();
-                                    this.local_pane.path_edit_active = true;
-                                    this.local_pane.filter_active = false;
-                                }
-                                cx.notify();
-                            })),
-                        )
-                    }),
-            )
-            .into_any_element()
+                row()
+                    .center_y()
+                    .gap(4.0)
+                    .child(small_action_btn(
+                        format!("{id_prefix}-xfer"),
+                        transfer_label,
+                        can_transfer,
+                        theme,
+                        move |this, _| {
+                            if can_transfer {
+                                this.transfer_selected_from(side);
+                            }
+                        },
+                    ))
+                    .child(small_action_btn(
+                        format!("{id_prefix}-filter"),
+                        "Filter",
+                        true,
+                        theme,
+                        move |this, tx| {
+                            let is_open = this.pane(side).filter_active;
+                            if is_open {
+                                this.pane_mut(side).filter_active = false;
+                            } else {
+                                this.open_filter(side, Some(tx));
+                            }
+                        },
+                    ))
+                    .child(small_action_btn(
+                        format!("{id_prefix}-mkdir"),
+                        "+ Folder",
+                        can_mutate,
+                        theme,
+                        move |this, tx| {
+                            if can_mutate {
+                                this.start_new_folder(side, Some(tx));
+                            }
+                        },
+                    ))
+                    .child(small_action_btn(
+                        format!("{id_prefix}-ren"),
+                        "Rename",
+                        has_one_selected && can_mutate,
+                        theme,
+                        move |this, tx| {
+                            if has_one_selected && can_mutate {
+                                this.start_rename(side, Some(tx));
+                            }
+                        },
+                    ))
+                    .child(small_action_btn(
+                        format!("{id_prefix}-del"),
+                        "Delete",
+                        has_any_selected && can_mutate,
+                        theme,
+                        move |this, _| {
+                            if has_any_selected && can_mutate {
+                                this.start_delete(side);
+                            }
+                        },
+                    )),
+            );
+
+        let path_widget = if pane.path_edit_active && side == PaneSide::Local {
+            row()
+                .grow(1.0)
+                .min_w(0.0)
+                .px(8.0)
+                .py(3.0)
+                .radius(4.0)
+                .fill(theme.bg_input)
+                .border(1.0, theme.border_focus)
+                .center_y()
+                .child(
+                    single_line_field(
+                        Self::input_key(PaneSide::Local, "path"),
+                        &pane.path_edit_input,
+                        "/path/to/folder",
+                        11.5,
+                        theme,
+                        |this: &mut Self| &mut this.local_pane.path_edit_input,
+                    )
+                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .on_submit(|this: &mut Self, tx: &mut Tx| this.submit_local_path_edit(tx)),
+                )
+        } else {
+            self.render_breadcrumbs(side, theme)
+        };
+
+        let mut bottom_row = row()
+            .w_full()
+            .center_y()
+            .gap(4.0)
+            .min_w(0.0)
+            .child(path_widget);
+
+        if side == PaneSide::Local {
+            bottom_row = bottom_row.child(small_action_btn(
+                format!("{id_prefix}-edit-path"),
+                if pane.path_edit_active { "Done" } else { "✎" },
+                true,
+                theme,
+                |this, tx| {
+                    if this.local_pane.path_edit_active {
+                        this.submit_local_path_edit(tx);
+                    } else {
+                        let current = this.local_pane.local_path.to_string_lossy().into_owned();
+                        this.local_pane.path_edit_input = edit_with_text(current, true);
+                        this.local_pane.path_edit_active = true;
+                        this.local_pane.filter_active = false;
+                        tx.focus_when_shown(Self::input_key(PaneSide::Local, "path"), true);
+                    }
+                },
+            ));
+        }
+
+        col()
+            .w_full()
+            .gap(4.0)
+            .px(8.0)
+            .py(6.0)
+            .fill(theme.bg_pane_header)
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+            .child(top_row)
+            .child(bottom_row)
     }
 
-    fn render_device_bar(
-        &self,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_device_bar(&self, theme: &ThemeColors) -> El {
         if self.connected_device_label.is_none() {
-            return div()
-                .h(px(28.0))
-                .flex()
-                .items_center()
+            let mut left = row()
+                .center_y()
+                .gap(4.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .clip_x()
+                .child(small_action_btn(
+                    "scan-usb-btn".to_owned(),
+                    "Scan USB",
+                    true,
+                    theme,
+                    |this, _| {
+                        this.connection_error = None;
+                        this.connection_busy = false;
+                        this.status_message = Some("Scanning USB bus...".into());
+                        this.worker
+                            .send(WorkerCommand::ScanDevices { auto_connect: true });
+                    },
+                ));
+
+            if self.config.show_mock_device {
+                left = left.child(small_action_btn(
+                    "connect-mock-btn".to_owned(),
+                    "Mock",
+                    !self.is_mock_mode,
+                    theme,
+                    |this, _| {
+                        this.worker.send(WorkerCommand::ConnectMock);
+                    },
+                ));
+            }
+
+            for dev in &self.discovered_devices {
+                let idx = dev.index;
+                let label = dev.label.clone();
+                left = left.child(small_action_btn(
+                    format!("usb-dev-{idx}"),
+                    format!("Connect: {label}"),
+                    true,
+                    theme,
+                    move |this, _| {
+                        this.connection_error = None;
+                        this.connection_busy = false;
+                        this.worker
+                            .send(WorkerCommand::ConnectLive { device_index: idx });
+                    },
+                ));
+            }
+
+            return row()
+                .h(28.0)
+                .w_full()
+                .center_y()
                 .justify_between()
-                .gap_2()
-                .px_2()
-                .bg(theme.bg_pane_header)
-                .border_b_1()
-                .border_color(theme.border)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            small_action_btn("scan-usb-btn".into(), "Scan USB", true, theme)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.connection_error = None;
-                                    this.connection_busy = false;
-                                    this.status_message = Some("Scanning USB bus...".into());
-                                    this.worker
-                                        .send(WorkerCommand::ScanDevices { auto_connect: true });
-                                    cx.notify();
-                                })),
-                        )
-                        .when(self.config.show_mock_device, |el| {
-                            el.child(
-                                small_action_btn(
-                                    "connect-mock-btn".into(),
-                                    "Mock",
-                                    !self.is_mock_mode,
-                                    theme,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.worker.send(WorkerCommand::ConnectMock);
-                                    cx.notify();
-                                })),
-                            )
-                        })
-                        .children(self.discovered_devices.iter().map(|dev| {
-                            let idx = dev.index;
-                            let label = dev.label.clone();
-                            small_action_btn(
-                                SharedString::from(format!("usb-dev-{idx}")),
-                                format!("Connect: {label}"),
-                                true,
-                                theme,
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.connection_error = None;
-                                this.connection_busy = false;
-                                this.worker.send(WorkerCommand::ConnectLive { device_index: idx });
-                                cx.notify();
-                            }))
-                        })),
-                )
-                .into_any_element();
+                .px(8.0)
+                .fill(theme.bg_pane_header)
+                .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+                .child(left);
         }
 
         let active_id = self.device_pane.active_storage_id;
@@ -2189,282 +2747,255 @@ impl RustyMtpApp {
             })
             .unwrap_or_else(|| ("No storage".into(), 0.0));
 
-        div()
-            .h(px(28.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_2()
-            .bg(theme.bg_pane_header)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .children(self.device_pane.storages.iter().enumerate().map(|(idx, st)| {
-                        let sid = st.storage_id;
-                        let selected = active_id == Some(sid);
-                        div()
-                            .id(SharedString::from(format!("storage-{idx}")))
-                            .px_2()
-                            .py(px(1.5))
-                            .rounded(px(4.0))
-                            .bg(if selected {
-                                theme.accent
-                            } else {
-                                theme.bg_badge
-                            })
-                            .text_color(if selected {
+        let mut storage_row = row().center_y().gap(4.0).grow(1.0).min_w(0.0).clip_x();
+        for (idx, st) in self.device_pane.storages.iter().enumerate() {
+            let sid = st.storage_id;
+            let selected = active_id == Some(sid);
+            storage_row = storage_row.child(
+                row()
+                    .key(format!("storage-{idx}"))
+                    .label(st.description.clone())
+                    .px(8.0)
+                    .py(1.5)
+                    .radius(4.0)
+                    .fill(if selected {
+                        theme.accent
+                    } else {
+                        theme.bg_badge
+                    })
+                    .hover_fill(if selected {
+                        theme.accent_hover
+                    } else {
+                        theme.bg_row_hover
+                    })
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |this: &mut Self| this.select_storage(sid))
+                    .child(
+                        text(st.description.clone())
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(if selected {
                                 theme.accent_text
                             } else {
                                 theme.text_secondary
                             })
-                            .text_size(px(11.0))
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(if selected {
-                                    theme.accent_hover
-                                } else {
-                                    theme.bg_row_hover
-                                })
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_storage(sid, cx);
-                            }))
-                            .child(st.description.clone())
-                    })),
+                            .nowrap()
+                            .a11y_hidden(),
+                    ),
+            );
+        }
+
+        let mut right_row = row().center_y().gap(8.0);
+        if active_info.is_some() {
+            right_row = right_row.child(
+                row()
+                    .size(54.0, 5.0)
+                    .radius(2.5)
+                    .fill(theme.bg_input)
+                    .clip_x()
+                    .child(el().h_full().w_frac(used_frac).fill(theme.accent)),
+            );
+        }
+        right_row = right_row
+            .child(
+                text(cap_label)
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(theme.text_muted)
+                    .nowrap(),
+            )
+            .child(small_action_btn(
+                "disconnect-dev-btn".to_owned(),
+                "Disconnect",
+                true,
+                theme,
+                |this, _| {
+                    this.worker.send(WorkerCommand::Disconnect);
+                },
+            ));
+
+        row()
+            .h(28.0)
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .px(8.0)
+            .fill(theme.bg_pane_header)
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+            .child(storage_row)
+            .child(right_row)
+    }
+
+    fn render_lock_screen_banner(&self, theme: &ThemeColors) -> El {
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .px(10.0)
+            .py(6.0)
+            .fill(theme.bg_pane_header)
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.warning)
+            .child(
+                text("Device connected with no exposed storage — unlock your phone and pick File Transfer (MTP).")
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(theme.warning)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .when(active_info.is_some(), |el| {
-                        el.child(
-                            div()
-                                .w(px(54.0))
-                                .h(px(5.0))
-                                .rounded(px(2.5))
-                                .bg(theme.bg_input)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(gpui::relative(used_frac))
-                                        .bg(theme.accent),
-                                ),
-                        )
+                row()
+                    .key("refresh-storages-btn")
+                    .label("Refresh Storages")
+                    .px(8.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(theme.warning)
+                    .cursor(Cursor::Pointer)
+                    .on_press(|this: &mut Self| {
+                        this.worker.send(WorkerCommand::RefreshStorages);
                     })
                     .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(theme.text_muted)
-                            .whitespace_nowrap()
-                            .child(cap_label),
-                    )
-                    .child(
-                        small_action_btn("disconnect-dev-btn".into(), "Disconnect", true, theme)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.worker.send(WorkerCommand::Disconnect);
-                                cx.notify();
-                            })),
+                        text("Refresh Storages")
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(theme.accent_text)
+                            .nowrap()
+                            .a11y_hidden(),
                     ),
             )
-            .into_any_element()
     }
 
-    fn render_lock_screen_banner(
-        &self,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        div()
-            .flex()
-            .items_center()
+    fn render_connection_error_banner(&self, err: &str, theme: &ThemeColors) -> El {
+        row()
+            .w_full()
+            .center_y()
             .justify_between()
-            .gap_2()
-            .px_2p5()
-            .py_1p5()
-            .bg(theme.bg_pane_header)
-            .border_b_1()
-            .border_color(theme.warning)
+            .gap(8.0)
+            .px(10.0)
+            .py(6.0)
+            .fill(theme.bg_pane_header)
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.danger)
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(11.0))
-                    .text_color(theme.warning)
-                    .child(
-                        "Device connected with no exposed storage — unlock your phone and pick File Transfer (MTP).",
-                    ),
+                text(err.to_owned())
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(theme.danger)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
             )
             .child(
-                div()
-                    .id("refresh-storages-btn")
-                    .px_2()
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(theme.warning)
-                    .text_color(theme.accent_text)
-                    .text_size(px(11.0))
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.worker.send(WorkerCommand::RefreshStorages);
-                        cx.notify();
-                    }))
-                    .child("Refresh Storages"),
-            )
-            .into_any_element()
-    }
-
-    fn render_connection_error_banner(
-        &self,
-        err: &str,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_2p5()
-            .py_1p5()
-            .bg(theme.bg_pane_header)
-            .border_b_1()
-            .border_color(theme.danger)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(11.0))
-                    .text_color(theme.danger)
-                    .child(err.to_owned()),
-            )
-            .child(
-                div()
-                    .id("retry-conn-err")
-                    .px_2()
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(theme.bg_badge)
-                    .text_color(theme.text_primary)
-                    .text_size(px(11.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.bg_row_hover))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                row()
+                    .key("retry-conn-err")
+                    .label("Retry")
+                    .px(8.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(theme.bg_badge)
+                    .hover_fill(theme.bg_row_hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(|this: &mut Self| {
                         this.connection_error = None;
                         this.worker
                             .send(WorkerCommand::ScanDevices { auto_connect: true });
-                        cx.notify();
-                    }))
-                    .child("Retry"),
-            )
-            .into_any_element()
-    }
-
-    fn render_busy_banner(&self, theme: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_2p5()
-            .py_1p5()
-            .bg(theme.bg_pane_header)
-            .border_b_1()
-            .border_color(theme.warning)
-            .child(
-                div()
-                    .flex_1()
-                    .text_size(px(11.0))
-                    .text_color(theme.warning)
+                    })
                     .child(
-                        "USB interface locked (on macOS, close Image Capture / Photos or run `killall ptpcamerad`, then Retry).",
+                        text("Retry")
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(theme.text_primary)
+                            .a11y_hidden(),
                     ),
             )
+    }
+
+    fn render_busy_banner(&self, theme: &ThemeColors) -> El {
+        row()
+            .w_full()
+            .center_y()
+            .justify_between()
+            .gap(8.0)
+            .px(10.0)
+            .py(6.0)
+            .fill(theme.bg_pane_header)
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.warning)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .gap_1p5()
+                text("USB interface locked (on macOS, close Image Capture / Photos or run `killall ptpcamerad`, then Retry).")
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(theme.warning)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                row()
+                    .center_y()
+                    .gap(6.0)
                     .child(
-                        div()
-                            .id("kill-ptpcamerad-btn")
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(theme.warning)
-                            .text_color(theme.accent_text)
-                            .text_size(px(11.0))
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        row()
+                            .key("kill-ptpcamerad-btn")
+                            .label("Stop ptpcamerad & Retry")
+                            .px(8.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(theme.warning)
+                            .cursor(Cursor::Pointer)
+                            .on_press(|this: &mut Self| {
                                 this.connection_busy = false;
                                 this.connection_error = None;
-                                this.status_message = Some("Stopping ptpcamerad & reconnecting...".into());
+                                this.status_message =
+                                    Some("Stopping ptpcamerad & reconnecting...".into());
                                 this.worker.send(WorkerCommand::KillPtpCameraAndRetry);
-                                cx.notify();
-                            }))
-                            .child("Stop ptpcamerad & Retry"),
+                            })
+                            .child(
+                                text("Stop ptpcamerad & Retry")
+                                    .font(TextStyle::new(11.0, 400.0))
+                                    .color(theme.accent_text)
+                                    .nowrap()
+                                    .a11y_hidden(),
+                            ),
                     )
                     .child(
-                        div()
-                            .id("retry-busy-usb")
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(theme.bg_badge)
-                            .text_color(theme.text_primary)
-                            .text_size(px(11.0))
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.bg_row_hover))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        row()
+                            .key("retry-busy-usb")
+                            .label("Retry")
+                            .px(8.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(theme.bg_badge)
+                            .hover_fill(theme.bg_row_hover)
+                            .cursor(Cursor::Pointer)
+                            .on_press(|this: &mut Self| {
                                 this.connection_busy = false;
                                 this.connection_error = None;
                                 this.worker
                                     .send(WorkerCommand::ScanDevices { auto_connect: true });
-                                cx.notify();
-                            }))
-                            .child("Retry"),
+                            })
+                            .child(
+                                text("Retry")
+                                    .font(TextStyle::new(11.0, 400.0))
+                                    .color(theme.text_primary)
+                                    .nowrap()
+                                    .a11y_hidden(),
+                            ),
                     ),
             )
-            .into_any_element()
     }
 
-    fn render_breadcrumbs(
-        &self,
-        side: PaneSide,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_breadcrumbs(&self, side: PaneSide, theme: &ThemeColors) -> El {
         let id_prefix = match side {
             PaneSide::Local => "loc-bc",
             PaneSide::Device => "dev-bc",
         };
-        let mut row = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_0p5()
-            .px_1p5()
-            .py(px(2.0))
-            .rounded(px(4.0))
-            .bg(theme.bg_input)
-            .border_1()
-            .border_color(theme.border)
-            .overflow_hidden();
+        let mut bar = row()
+            .grow(1.0)
+            .min_w(0.0)
+            .center_y()
+            .gap(2.0)
+            .px(6.0)
+            .py(2.0)
+            .radius(4.0)
+            .fill(theme.bg_input)
+            .border(1.0, theme.border)
+            .clip_x();
 
         match side {
             PaneSide::Local => {
@@ -2473,53 +3004,48 @@ impl RustyMtpApp {
                 for (i, (label, path)) in crumbs.into_iter().enumerate() {
                     let is_last = i + 1 == len;
                     let target = path.clone();
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("{id_prefix}-{i}")))
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px_1()
-                            .py(px(1.0))
-                            .rounded(px(3.0))
-                            .text_size(px(11.5))
-                            .text_color(if is_last {
-                                theme.text_primary
-                            } else {
-                                theme.text_secondary
+                    bar = bar.child(
+                        row()
+                            .key(format!("{id_prefix}-{i}"))
+                            .label(label.clone())
+                            .px(4.0)
+                            .py(1.0)
+                            .radius(3.0)
+                            .hover_fill(theme.bg_row_hover)
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |this: &mut Self, tx: &mut Tx| {
+                                this.navigate_local(target.clone(), true, tx);
                             })
-                            .font_weight(if is_last {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.bg_row_hover))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.navigate_local(target.clone(), true, cx);
-                            }))
-                            .child(label),
+                            .child(
+                                text(label)
+                                    .font(TextStyle::new(11.5, if is_last { 600.0 } else { 400.0 }))
+                                    .color(if is_last {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .nowrap()
+                                    .a11y_hidden(),
+                            ),
                     );
                     if !is_last && i > 0 {
-                        row = row.child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.text_muted)
-                                .child("/"),
+                        bar = bar.child(
+                            text("/")
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(theme.text_muted),
                         );
                     }
                 }
             }
             PaneSide::Device => {
                 if self.connected_device_label.is_none() {
-                    return row
-                        .child(
-                            div()
-                                .px_1()
-                                .text_size(px(11.5))
-                                .text_color(theme.text_muted)
-                                .child("Not connected"),
-                        )
-                        .into_any_element();
+                    return bar.child(
+                        row().px(4.0).child(
+                            text("Not connected")
+                                .font(TextStyle::new(11.5, 400.0))
+                                .color(theme.text_muted),
+                        ),
+                    );
                 }
 
                 let crumbs = &self.device_pane.device_path;
@@ -2530,146 +3056,160 @@ impl RustyMtpApp {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "Root".to_owned());
 
-                row = row.child(
-                    div()
-                        .id("dev-bc-root")
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .px_1()
-                        .py(px(1.0))
-                        .rounded(px(3.0))
-                        .text_size(px(11.5))
-                        .text_color(if crumbs.is_empty() {
-                            theme.text_primary
-                        } else {
-                            theme.text_secondary
+                bar = bar.child(
+                    row()
+                        .key("dev-bc-root")
+                        .label(format!("{storage_name}:/"))
+                        .px(4.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .hover_fill(theme.bg_row_hover)
+                        .cursor(Cursor::Pointer)
+                        .on_press(|this: &mut Self| {
+                            this.navigate_device(Vec::new(), true);
                         })
-                        .font_weight(if crumbs.is_empty() {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.bg_row_hover))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.navigate_device(Vec::new(), true, cx);
-                        }))
-                        .child(format!("{storage_name}:/")),
+                        .child(
+                            text(format!("{storage_name}:/"))
+                                .font(TextStyle::new(
+                                    11.5,
+                                    if crumbs.is_empty() { 600.0 } else { 400.0 },
+                                ))
+                                .color(if crumbs.is_empty() {
+                                    theme.text_primary
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .nowrap()
+                                .a11y_hidden(),
+                        ),
                 );
 
                 for (i, crumb) in crumbs.iter().enumerate() {
                     let is_last = i + 1 == crumbs.len();
                     let target_path = crumbs[..=i].to_vec();
-                    row = row
+                    bar = bar
                         .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(theme.text_muted)
-                                .child("/"),
+                            text("/")
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(theme.text_muted),
                         )
                         .child(
-                            div()
-                                .id(SharedString::from(format!("dev-bc-{i}")))
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .px_1()
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .text_size(px(11.5))
-                                .text_color(if is_last {
-                                    theme.text_primary
-                                } else {
-                                    theme.text_secondary
+                            row()
+                                .key(format!("dev-bc-{i}"))
+                                .label(crumb.name.clone())
+                                .px(4.0)
+                                .py(1.0)
+                                .radius(3.0)
+                                .hover_fill(theme.bg_row_hover)
+                                .cursor(Cursor::Pointer)
+                                .on_press(move |this: &mut Self| {
+                                    this.navigate_device(target_path.clone(), true);
                                 })
-                                .font_weight(if is_last {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.bg_row_hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.navigate_device(target_path.clone(), true, cx);
-                                }))
-                                .child(crumb.name.clone()),
+                                .child(
+                                    text(crumb.name.clone())
+                                        .font(TextStyle::new(
+                                            11.5,
+                                            if is_last { 600.0 } else { 400.0 },
+                                        ))
+                                        .color(if is_last {
+                                            theme.text_primary
+                                        } else {
+                                            theme.text_secondary
+                                        })
+                                        .nowrap()
+                                        .a11y_hidden(),
+                                ),
                         );
                 }
             }
         }
 
-        row.into_any_element()
+        bar
     }
 
-    fn render_filter_bar(
-        &self,
-        side: PaneSide,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_filter_bar(&self, side: PaneSide, theme: &ThemeColors) -> El {
         let pane = self.pane(side);
-        let id = match side {
+        let clear_key = match side {
             PaneSide::Local => "loc-filter-clear",
             PaneSide::Device => "dev-filter-clear",
         };
-        div()
-            .flex()
-            .items_center()
+        let input_key = Self::input_key(side, "filter");
+
+        let field = single_line_field(
+            input_key,
+            &pane.filter_input,
+            "Type to filter…",
+            11.5,
+            theme,
+            move |this: &mut Self| &mut this.pane_mut(side).filter_input,
+        )
+        .grow(1.0)
+        .min_w(0.0)
+        .on_input_change(move |this: &mut Self, _: &mut Tx| {
+            let cfg = this.config.clone();
+            this.pane_mut(side).recompute_visible(&cfg);
+        })
+        .on_submit(move |this: &mut Self, tx: &mut Tx| {
+            this.pane_mut(side).filter_active = false;
+            tx.blur();
+        });
+
+        row()
+            .w_full()
+            .center_y()
             .justify_between()
-            .gap_2()
-            .px_2()
-            .py(px(4.0))
-            .bg(theme.bg_input)
-            .border_b_1()
-            .border_color(if pane.filter_active {
-                theme.border_focus
-            } else {
-                theme.border
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(11.5))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(theme.text_muted)
-                            .child("Filter:"),
-                    )
-                    .child(render_text_input(&pane.filter_input, "Type to filter…", theme)),
+            .gap(8.0)
+            .px(8.0)
+            .py(4.0)
+            .fill(theme.bg_input)
+            .border_sides(
+                [0.0, 0.0, 1.0, 0.0],
+                if pane.filter_active {
+                    theme.border_focus
+                } else {
+                    theme.border
+                },
             )
             .child(
-                div()
-                    .id(id)
-                    .px_1p5()
-                    .py(px(1.0))
-                    .rounded(px(3.0))
-                    .text_size(px(11.0))
-                    .text_color(theme.text_secondary)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.bg_row_hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                row()
+                    .center_y()
+                    .gap(6.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text("Filter:")
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(theme.text_muted),
+                    )
+                    .child(field),
+            )
+            .child(
+                row()
+                    .key(clear_key)
+                    .label("Clear filter")
+                    .px(6.0)
+                    .py(1.0)
+                    .radius(3.0)
+                    .hover_fill(theme.bg_row_hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |this: &mut Self, tx: &mut Tx| {
                         let cfg = this.config.clone();
                         let p = this.pane_mut(side);
                         p.filter_active = false;
                         p.filter_input.clear();
                         p.recompute_visible(&cfg);
-                        cx.notify();
-                    }))
-                    .child("Clear"),
+                        tx.blur();
+                    })
+                    .child(
+                        text("Clear")
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(theme.text_secondary)
+                            .a11y_hidden(),
+                    ),
             )
-            .into_any_element()
     }
 
-    fn render_inline_prompt(
-        &self,
-        side: PaneSide,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_inline_prompt(&self, side: PaneSide, theme: &ThemeColors) -> El {
         let pane = self.pane(side);
         let id_pfx = match side {
             PaneSide::Local => "loc-pr",
@@ -2677,62 +3217,90 @@ impl RustyMtpApp {
         };
 
         let mut is_danger = false;
-        let prompt_content: AnyElement = match &pane.inline_prompt {
-            InlinePrompt::None => return div().into_any_element(),
-            InlinePrompt::NewFolder { input } => div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_secondary)
-                        .child("New folder:"),
+        let prompt_content = match &pane.inline_prompt {
+            InlinePrompt::None => return el(),
+            InlinePrompt::NewFolder { input } => {
+                let field = single_line_field(
+                    Self::input_key(side, "mkdir"),
+                    input,
+                    "Folder name",
+                    12.0,
+                    theme,
+                    move |this: &mut Self| {
+                        let p = this.pane_mut(side);
+                        match &mut p.inline_prompt {
+                            InlinePrompt::NewFolder { input } => input,
+                            _ => &mut p.path_edit_input,
+                        }
+                    },
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .max_w(px(340.0))
-                        .px_2()
-                        .py(px(2.5))
-                        .rounded(px(4.0))
-                        .bg(theme.bg_input)
-                        .border_1()
-                        .border_color(theme.border_focus)
-                        .text_size(px(12.0))
-                        .child(render_text_input(input, "Folder name", theme)),
+                .w_full()
+                .on_submit(move |this: &mut Self, tx: &mut Tx| this.confirm_inline_prompt(side, Some(tx)));
+
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        text("New folder:")
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(theme.text_secondary)
+                            .nowrap(),
+                    )
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .max_w(340.0)
+                            .px(8.0)
+                            .py(2.5)
+                            .radius(4.0)
+                            .fill(theme.bg_input)
+                            .border(1.0, theme.border_focus)
+                            .child(field),
+                    )
+            }
+            InlinePrompt::Rename { input, .. } => {
+                let field = single_line_field(
+                    Self::input_key(side, "rename"),
+                    input,
+                    "New name",
+                    12.0,
+                    theme,
+                    move |this: &mut Self| {
+                        let p = this.pane_mut(side);
+                        match &mut p.inline_prompt {
+                            InlinePrompt::Rename { input, .. } => input,
+                            _ => &mut p.path_edit_input,
+                        }
+                    },
                 )
-                .into_any_element(),
-            InlinePrompt::Rename { input, .. } => div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_secondary)
-                        .child("Rename to:"),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .max_w(px(340.0))
-                        .px_2()
-                        .py(px(2.5))
-                        .rounded(px(4.0))
-                        .bg(theme.bg_input)
-                        .border_1()
-                        .border_color(theme.border_focus)
-                        .text_size(px(12.0))
-                        .child(render_text_input(input, "New name", theme)),
-                )
-                .into_any_element(),
+                .w_full()
+                .on_submit(move |this: &mut Self, tx: &mut Tx| this.confirm_inline_prompt(side, Some(tx)));
+
+                row()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .center_y()
+                    .gap(8.0)
+                    .child(
+                        text("Rename to:")
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(theme.text_secondary)
+                            .nowrap(),
+                    )
+                    .child(
+                        row()
+                            .grow(1.0)
+                            .max_w(340.0)
+                            .px(8.0)
+                            .py(2.5)
+                            .radius(4.0)
+                            .fill(theme.bg_input)
+                            .border(1.0, theme.border_focus)
+                            .child(field),
+                    )
+            }
             InlinePrompt::ConfirmDelete { targets } => {
                 is_danger = true;
                 let label = if targets.len() == 1 {
@@ -2740,93 +3308,96 @@ impl RustyMtpApp {
                 } else {
                     format!("Delete {} selected items?", targets.len())
                 };
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(12.0))
-                    .text_color(theme.danger)
-                    .child(label)
-                    .into_any_element()
+                row().grow(1.0).min_w(0.0).child(
+                    text(label)
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(theme.danger)
+                        .truncate()
+                        .w_full(),
+                )
             }
         };
 
-        div()
-            .flex()
-            .items_center()
+        row()
+            .w_full()
+            .center_y()
             .justify_between()
-            .gap_2()
-            .px_2p5()
-            .py(px(5.0))
-            .bg(theme.bg_pane_header)
-            .border_b_1()
-            .border_color(if is_danger {
-                theme.danger
-            } else {
-                theme.border_focus
-            })
+            .gap(8.0)
+            .px(10.0)
+            .py(5.0)
+            .fill(theme.bg_pane_header)
+            .border_sides(
+                [0.0, 0.0, 1.0, 0.0],
+                if is_danger {
+                    theme.danger
+                } else {
+                    theme.border_focus
+                },
+            )
             .child(prompt_content)
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .gap_1p5()
+                row()
+                    .center_y()
+                    .gap(6.0)
                     .child(
-                        div()
-                            .id(SharedString::from(format!("{id_pfx}-ok")))
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(if is_danger {
+                        row()
+                            .key(format!("{id_pfx}-ok"))
+                            .label("Confirm")
+                            .px(8.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(if is_danger {
                                 theme.danger
                             } else {
                                 theme.accent
                             })
-                            .text_color(theme.accent_text)
-                            .text_size(px(11.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.confirm_inline_prompt(side, cx);
-                            }))
-                            .child(if is_danger {
-                                "Delete (Enter)"
-                            } else {
-                                "Confirm (Enter)"
-                            }),
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |this: &mut Self, tx: &mut Tx| {
+                                this.confirm_inline_prompt(side, Some(tx));
+                            })
+                            .child(
+                                text(if is_danger {
+                                    "Delete (Enter)"
+                                } else {
+                                    "Confirm (Enter)"
+                                })
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(theme.accent_text)
+                                .nowrap()
+                                .a11y_hidden(),
+                            ),
                     )
                     .child(
-                        div()
-                            .id(SharedString::from(format!("{id_pfx}-cancel")))
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(theme.bg_badge)
-                            .text_color(theme.text_secondary)
-                            .text_size(px(11.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.cancel_inline_prompt(side, cx);
-                            }))
-                            .child("Cancel"),
+                        row()
+                            .key(format!("{id_pfx}-cancel"))
+                            .label("Cancel")
+                            .px(8.0)
+                            .py(2.0)
+                            .radius(4.0)
+                            .fill(theme.bg_badge)
+                            .hover_fill(theme.bg_row_hover)
+                            .cursor(Cursor::Pointer)
+                            .on_press(move |this: &mut Self, tx: &mut Tx| {
+                                this.cancel_inline_prompt(side, Some(tx));
+                            })
+                            .child(
+                                text("Cancel")
+                                    .font(TextStyle::new(11.0, 400.0))
+                                    .color(theme.text_secondary)
+                                    .nowrap()
+                                    .a11y_hidden(),
+                            ),
                     ),
             )
-            .into_any_element()
     }
 
-    fn render_list_header(
-        &self,
-        side: PaneSide,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_list_header(&self, side: PaneSide, theme: &ThemeColors) -> El {
         let pane = self.pane(side);
         let cfg = &self.config;
         let id_pfx = match side {
             PaneSide::Local => "loc-hdr",
             PaneSide::Device => "dev-hdr",
         };
-
         let arrow_for = |key: SortKey| -> &'static str {
             if pane.sort_key == key {
                 pane.sort_order.arrow()
@@ -2835,390 +3406,309 @@ impl RustyMtpApp {
             }
         };
 
-        div()
-            .h(px(24.0))
+        let mut hdr = row()
+            .h(24.0)
             .w_full()
-            .flex()
-            .items_center()
-            .overflow_hidden()
-            .px_2()
-            .gap_2()
-            .bg(theme.bg_pane_header)
-            .border_b_1()
-            .border_color(theme.border)
-            .text_size(px(11.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(theme.text_secondary)
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.appearance_open = false;
-                    this.column_menu_pos = Some(ev.position);
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("{id_pfx}-name")))
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(theme.text_primary))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_sort(side, SortKey::Name, cx);
-                    }))
-                    .child(format!("Name {}", arrow_for(SortKey::Name))),
-            )
-            .when(cfg.columns.size, |el| {
-                let start_w = cfg.column_widths.size;
-                el.child(
-                    div()
-                        .w(px(cfg.column_widths.size))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .child(col_resize_handle(
-                            SharedString::from(format!("{id_pfx}-rsz-size")),
-                            ResizeCol::Size,
-                            start_w,
-                            theme,
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("{id_pfx}-size")))
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_right()
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(theme.text_primary))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_sort(side, SortKey::Size, cx);
-                                }))
-                                .child(format!("Size {}", arrow_for(SortKey::Size))),
-                        ),
-                )
-            })
-            .when(cfg.columns.modified, |el| {
-                let start_w = cfg.column_widths.modified;
-                el.child(
-                    div()
-                        .w(px(cfg.column_widths.modified))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .child(col_resize_handle(
-                            SharedString::from(format!("{id_pfx}-rsz-mod")),
-                            ResizeCol::Modified,
-                            start_w,
-                            theme,
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("{id_pfx}-mod")))
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_right()
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(theme.text_primary))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_sort(side, SortKey::Modified, cx);
-                                }))
-                                .child(format!("Modified {}", arrow_for(SortKey::Modified))),
-                        ),
-                )
-            })
-            .when(cfg.columns.kind, |el| {
-                let start_w = cfg.column_widths.kind;
-                el.child(
-                    div()
-                        .w(px(cfg.column_widths.kind))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .child(col_resize_handle(
-                            SharedString::from(format!("{id_pfx}-rsz-kind")),
-                            ResizeCol::Kind,
-                            start_w,
-                            theme,
-                            cx,
-                        ))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("{id_pfx}-kind")))
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_right()
-                                .cursor_pointer()
-                                .hover(|s| s.text_color(theme.text_primary))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_sort(side, SortKey::Kind, cx);
-                                }))
-                                .child(format!("Kind {}", arrow_for(SortKey::Kind))),
-                        ),
-                )
+            .center_y()
+            .clip_x()
+            .px(8.0)
+            .gap(8.0)
+            .fill(theme.bg_pane_header)
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+            .on_secondary_press(|this: &mut Self, press, tx| {
+                this.open_column_menu(press, tx);
             })
             .child(
-                div()
-                    .id(SharedString::from(format!("{id_pfx}-col-menu")))
-                    .w(px(20.0))
-                    .h(px(18.0))
-                    .flex_shrink_0()
-                    .rounded(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.bg_row_hover).text_color(theme.text_primary))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.appearance_open = false;
-                            if this.column_menu_pos.is_some() {
-                                this.column_menu_pos = None;
-                            } else {
-                                this.column_menu_pos = Some(ev.position);
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child("⋯"),
-            )
-            .into_any_element()
+                row()
+                    .key(format!("{id_pfx}-name"))
+                    .label("Sort by Name")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |this: &mut Self| this.set_sort(side, SortKey::Name))
+                    .child(
+                        text(format!("Name {}", arrow_for(SortKey::Name)))
+                            .font(TextStyle::new(11.0, 600.0))
+                            .color(theme.text_secondary)
+                            .truncate()
+                            .w_full()
+                            .a11y_hidden(),
+                    ),
+            );
+
+        if cfg.columns.size {
+            hdr = hdr.child(header_col_with_resizer(
+                format!("{id_pfx}-size"),
+                format!("{id_pfx}-rsz-size"),
+                cfg.column_widths.size,
+                format!("Size {}", arrow_for(SortKey::Size)),
+                ResizeCol::Size,
+                side,
+                SortKey::Size,
+                theme,
+            ));
+        }
+        if cfg.columns.modified {
+            hdr = hdr.child(header_col_with_resizer(
+                format!("{id_pfx}-mod"),
+                format!("{id_pfx}-rsz-mod"),
+                cfg.column_widths.modified,
+                format!("Modified {}", arrow_for(SortKey::Modified)),
+                ResizeCol::Modified,
+                side,
+                SortKey::Modified,
+                theme,
+            ));
+        }
+        if cfg.columns.kind {
+            hdr = hdr.child(header_col_with_resizer(
+                format!("{id_pfx}-kind"),
+                format!("{id_pfx}-rsz-kind"),
+                cfg.column_widths.kind,
+                format!("Kind {}", arrow_for(SortKey::Kind)),
+                ResizeCol::Kind,
+                side,
+                SortKey::Kind,
+                theme,
+            ));
+        }
+
+        hdr.child(
+            row()
+                .key(format!("{id_pfx}-col-menu"))
+                .label("Columns menu")
+                .size(20.0, 18.0)
+                .radius(4.0)
+                .center()
+                .hover_fill(theme.bg_row_hover)
+                .cursor(Cursor::Pointer)
+                .on_press(|this: &mut Self, tx: &mut Tx| {
+                    let pt = tx.press_point().map_or_else(
+                        || PointerPress { x: 200.0, y: 120.0 },
+                        |p| p.window(),
+                    );
+                    this.open_column_menu(pt, tx);
+                })
+                .child(
+                    text("⋯")
+                        .font(TextStyle::new(11.0, 600.0))
+                        .color(theme.text_secondary)
+                        .a11y_hidden(),
+                ),
+        )
     }
 
-    fn render_pane_body(
-        &self,
-        side: PaneSide,
-        is_active: bool,
-        grid_cols: usize,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_pane_body(&self, side: PaneSide, is_active: bool, grid_cols: usize, theme: &ThemeColors) -> El {
         if side == PaneSide::Device && self.connected_device_label.is_none() {
-            return div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .px_6()
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.text_primary)
-                        .child("No MTP device connected"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(theme.text_muted)
-                        .child(if self.config.show_mock_device {
-                            "Plug in your Android device in File Transfer (MTP) mode, or test with the Mock device."
-                        } else {
-                            "Plug in your Android device in File Transfer (MTP) mode."
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
+            let mut btns = row().center_y().gap(8.0).child(
+                row()
+                    .key("empty-scan-usb")
+                    .label("Scan USB Devices")
+                    .px(12.0)
+                    .py(6.0)
+                    .radius(5.0)
+                    .fill(theme.accent)
+                    .hover_fill(theme.accent_hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(|this: &mut Self| {
+                        this.worker
+                            .send(WorkerCommand::ScanDevices { auto_connect: true });
+                    })
+                    .child(
+                        text("Scan USB Devices")
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(theme.accent_text)
+                            .a11y_hidden(),
+                    ),
+            );
+            if self.config.show_mock_device {
+                btns = btns.child(
+                    row()
+                        .key("empty-open-mock")
+                        .label("Use Mock Device")
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(5.0)
+                        .fill(theme.bg_badge)
+                        .hover_fill(theme.bg_row_hover)
+                        .cursor(Cursor::Pointer)
+                        .on_press(|this: &mut Self| {
+                            this.worker.send(WorkerCommand::ConnectMock);
+                        })
                         .child(
-                            div()
-                                .id("empty-scan-usb")
-                                .px_3()
-                                .py_1p5()
-                                .rounded(px(5.0))
-                                .bg(theme.accent)
-                                .text_color(theme.accent_text)
-                                .text_size(px(12.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.accent_hover))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.worker
-                                        .send(WorkerCommand::ScanDevices { auto_connect: true });
-                                    cx.notify();
-                                }))
-                                .child("Scan USB Devices"),
-                        )
-                        .when(self.config.show_mock_device, |el| {
-                            el.child(
-                                div()
-                                    .id("empty-open-mock")
-                                    .px_3()
-                                    .py_1p5()
-                                    .rounded(px(5.0))
-                                    .bg(theme.bg_badge)
-                                    .text_color(theme.text_primary)
-                                    .text_size(px(12.0))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(theme.bg_row_hover))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.worker.send(WorkerCommand::ConnectMock);
-                                        cx.notify();
-                                    }))
-                                    .child("Use Mock Device"),
-                            )
-                        }),
+                            text("Use Mock Device")
+                                .font(TextStyle::new(12.0, 400.0))
+                                .color(theme.text_primary)
+                                .a11y_hidden(),
+                        ),
+                );
+            }
+
+            return col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .gap(12.0)
+                .px(24.0)
+                .child(
+                    text("No MTP device connected")
+                        .font(TextStyle::new(13.0, 500.0))
+                        .color(theme.text_primary),
                 )
-                .into_any_element();
+                .child(
+                    text(if self.config.show_mock_device {
+                        "Plug in your Android device in File Transfer (MTP) mode, or test with the Mock device."
+                    } else {
+                        "Plug in your Android device in File Transfer (MTP) mode."
+                    })
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(theme.text_muted),
+                )
+                .child(btns);
         }
 
         let pane = self.pane(side);
-        let right_click_bg = cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-            cx.stop_propagation();
-            this.active_pane = side;
-            this.appearance_open = false;
-            this.column_menu_pos = None;
-            this.context_menu = Some(ContextMenuState {
-                pos: ev.position,
-                side,
-                target: None,
-            });
-            window.focus(&this.focus_handle, cx);
-            cx.notify();
-        });
-
         if pane.loading && pane.visible_entries.is_empty() {
             let loading_msg = pane
                 .loading_progress
                 .map(|(loaded, total)| format!("Loading device directory ({loaded} / {total})..."))
                 .unwrap_or_else(|| "Loading device directory...".into());
-            return div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.0))
-                .text_color(theme.text_muted)
-                .on_mouse_down(MouseButton::Right, right_click_bg)
-                .child(loading_msg)
-                .into_any_element();
+            return col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .on_secondary_press(move |this: &mut Self, press, tx| {
+                    this.open_empty_context_menu(side, press, tx);
+                })
+                .child(
+                    text(loading_msg)
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(theme.text_muted),
+                );
         }
 
         if pane.visible_entries.is_empty() {
-            return div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(12.0))
-                .text_color(theme.text_muted)
-                .on_mouse_down(MouseButton::Right, right_click_bg)
-                .child(if pane.filter_input.text.is_empty() {
-                    "Empty folder"
-                } else {
-                    "No matching items"
+            return col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .center()
+                .on_secondary_press(move |this: &mut Self, press, tx| {
+                    this.open_empty_context_menu(side, press, tx);
                 })
-                .into_any_element();
+                .child(
+                    text(if pane.filter_input.text.is_empty() {
+                        "Empty folder"
+                    } else {
+                        "No matching items"
+                    })
+                    .font(TextStyle::new(12.0, 400.0))
+                    .color(theme.text_muted),
+                );
         }
 
+        let scroll_key = match (side, self.config.view_mode) {
+            (PaneSide::Local, ViewMode::List) => "list-local",
+            (PaneSide::Device, ViewMode::List) => "list-device",
+            (PaneSide::Local, ViewMode::Grid) => "grid-local",
+            (PaneSide::Device, ViewMode::Grid) => "grid-device",
+        };
+        let rows_key = match (side, self.config.view_mode) {
+            (PaneSide::Local, ViewMode::List) => "list-rows-local",
+            (PaneSide::Device, ViewMode::List) => "list-rows-device",
+            (PaneSide::Local, ViewMode::Grid) => "grid-rows-local",
+            (PaneSide::Device, ViewMode::Grid) => "grid-rows-device",
+        };
+
+        let dark = ThemeColors::is_dark(self.config.theme, false);
         let theme_copy = *theme;
-        let list_id: SharedString = match (side, self.config.view_mode) {
-            (PaneSide::Local, ViewMode::List) => "list-local".into(),
-            (PaneSide::Device, ViewMode::List) => "list-device".into(),
-            (PaneSide::Local, ViewMode::Grid) => "grid-local".into(),
-            (PaneSide::Device, ViewMode::Grid) => "grid-device".into(),
-        };
-
-        let scroll_handle = pane.scroll_handle.clone();
-        let item_count = match self.config.view_mode {
-            ViewMode::List => pane.visible_entries.len(),
-            ViewMode::Grid => pane.visible_entries.len().div_ceil(grid_cols.max(1)),
-        };
-
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .on_mouse_down(MouseButton::Right, right_click_bg)
-            .when_some(
-                (pane.loading).then_some(pane.loading_progress).flatten(),
-                |el, (loaded, total)| {
-                    el.child(
-                        div()
-                            .h(px(20.0))
-                            .w_full()
-                            .px_2p5()
-                            .flex()
-                            .items_center()
-                            .bg(theme.bg_pane_header)
-                            .border_b_1()
-                            .border_color(theme.border)
-                            .text_size(px(10.5))
-                            .text_color(theme.accent)
-                            .child(format!("Streaming listing: {loaded} / {total} items…")),
+        let scroll_content = match self.config.view_mode {
+            ViewMode::List => {
+                let count = pane.visible_entries.len();
+                let row_h = self.config.row_height();
+                col()
+                    .key(rows_key)
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        count,
+                        row_h,
+                        move |s: &Self, i| match s.pane(side).visible_entries.get(i) {
+                            Some(e) => Cow::Owned(side.row_key(&e.id)),
+                            None => Cow::Owned(format!("{}-{i}", side.row_key_prefix())),
+                        },
+                        move |s: &Self, i| {
+                            if let Some(entry) = s.pane(side).visible_entries.get(i) {
+                                render_list_row(s, side, i, entry, is_active, &theme_copy)
+                            } else {
+                                el().h(row_h)
+                            }
+                        },
                     )
-                },
-            )
-            .child(
-                uniform_list(
-                    list_id,
-                    item_count,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                        let cfg = &this.config;
-                        match cfg.view_mode {
-                            ViewMode::List => range
-                                .filter_map(|idx| {
-                                    let entry = this.pane(side).visible_entries.get(idx)?.clone();
-                                    let selected =
-                                        this.pane(side).selected_ids.contains(&entry.id);
-                                    Some(render_list_row(
-                                        this,
-                                        side,
-                                        idx,
-                                        entry,
-                                        selected,
-                                        is_active,
-                                        cfg,
-                                        &theme_copy,
-                                        cx,
-                                    ))
-                                })
-                                .collect(),
-                            ViewMode::Grid => range
-                                .map(|row_idx| {
-                                    render_grid_row(
-                                        this,
-                                        side,
-                                        row_idx,
-                                        grid_cols,
-                                        is_active,
-                                        &theme_copy,
-                                        cx,
-                                    )
-                                })
-                                .collect(),
-                        }
-                    }),
-                )
-                .flex_1()
-                .size_full()
-                .track_scroll(&scroll_handle),
-            )
-            .into_any_element()
+            }
+            ViewMode::Grid => {
+                let cols = grid_cols.max(1);
+                let row_count = pane.visible_entries.len().div_ceil(cols);
+                let tile_h =
+                    (self.config.grid_icon_size + self.config.font_size * 2.4 + 24.0).round();
+                let est_row_h = tile_h + 8.0;
+                col()
+                    .key(rows_key)
+                    .w_full()
+                    .growth(GrowthSpec::default())
+                    .virtual_rows(
+                        row_count,
+                        est_row_h,
+                        move |_: &Self, r| Cow::Owned(format!("{}-grow-{r}-c{cols}", side.row_key_prefix())),
+                        move |s: &Self, r| render_grid_row(s, side, r, cols, is_active, &theme_copy),
+                    )
+            }
+        };
+        let _ = dark;
+
+        let mut body = col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .on_secondary_press(move |this: &mut Self, press, tx| {
+                this.open_empty_context_menu(side, press, tx);
+            });
+
+        if pane.loading {
+            if let Some((loaded, total)) = pane.loading_progress {
+                body = body.child(
+                    row()
+                        .h(20.0)
+                        .w_full()
+                        .px(10.0)
+                        .center_y()
+                        .fill(theme.bg_pane_header)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+                        .child(
+                            text(format!("Streaming listing: {loaded} / {total} items…"))
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(theme.accent),
+                        ),
+                );
+            }
+        }
+
+        body.child(
+            col()
+                .key(scroll_key)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(scroll_content),
+        )
     }
 
-    fn render_status_bar(&self, theme: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+    fn render_status_bar(&self, theme: &ThemeColors) -> El {
         let pane = self.pane(self.active_pane);
         let (sel_count, sel_bytes) = pane.selection_stats();
         let total_items = pane.visible_entries.len();
@@ -3269,785 +3759,65 @@ impl RustyMtpApp {
             .clone()
             .unwrap_or_else(|| "Drag & Drop or F5 transfer · Tab switch · Cmd+F filter".into());
 
-        div()
-            .h(px(24.0))
+        let mut bar = row()
+            .key("status-bar")
+            .h(24.0)
             .w_full()
-            .flex()
-            .items_center()
+            .center_y()
             .justify_between()
-            .gap_3()
-            .px_2p5()
-            .bg(theme.bg_toolbar)
-            .border_t_1()
-            .border_color(theme.border)
-            .text_size(px(11.0))
+            .gap(12.0)
+            .px(10.0)
+            .fill(theme.bg_toolbar)
+            .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
+                text(left)
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(theme.text_secondary)
                     .truncate()
-                    .text_color(theme.text_secondary)
-                    .child(left),
-            )
-            .when(active_jobs > 0 && !self.transfer_drawer_open, |el| {
-                el.child(
-                    div()
-                        .id("status-progress-pill")
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .px_1p5()
-                        .py(px(1.5))
-                        .rounded(px(4.0))
-                        .bg(theme.bg_badge)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.bg_row_hover))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.transfer_drawer_open = true;
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .w(px(64.0))
-                                .h(px(5.0))
-                                .rounded(px(2.5))
-                                .bg(theme.bg_input)
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(gpui::relative(progress_frac))
-                                        .bg(theme.accent),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(theme.text_primary)
-                                .child(format!("{active_jobs} running · {progress_pct}%")),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_color(theme.text_muted)
-                    .child(right),
-            )
-            .into_any_element()
-    }
+                    .grow(1.0)
+                    .min_w(0.0),
+            );
 
-    fn render_context_menu(
-        &self,
-        menu: &ContextMenuState,
-        viewport: gpui::Size<Pixels>,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let side = menu.side;
-        let has_device = self.connected_device_label.is_some();
-        let can_mutate = side == PaneSide::Local || has_device;
-        let menu_w = 218.0f32;
-        let est_h = if menu.target.is_some() { 260.0f32 } else { 188.0f32 };
-        let max_x = (f32::from(viewport.width) - menu_w - 8.0).max(8.0);
-        let max_y = (f32::from(viewport.height) - est_h - 8.0).max(8.0);
-        let left = f32::from(menu.pos.x).clamp(8.0, max_x);
-        let top = f32::from(menu.pos.y).clamp(8.0, max_y);
-
-        let item_row = |id: &'static str, label: String, enabled: bool, danger: bool| {
-            let mut row = div()
-                .id(id)
-                .px_2()
-                .py(px(4.0))
-                .rounded(px(4.0))
-                .flex()
-                .items_center()
-                .text_size(px(11.5))
-                .truncate()
-                .text_color(if !enabled {
-                    theme.text_muted
-                } else if danger {
-                    theme.danger
-                } else {
-                    theme.text_primary
-                });
-            if enabled {
-                row = row.cursor_pointer().hover(|s| s.bg(theme.bg_row_hover));
-            }
-            row.child(label)
-        };
-
-        let mut container = div()
-            .id("file-context-menu")
-            .absolute()
-            .top(px(top))
-            .left(px(left))
-            .w(px(menu_w))
-            .p_1p5()
-            .rounded(px(8.0))
-            .bg(theme.bg_popover)
-            .border_1()
-            .border_color(theme.border_focus)
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
-
-        if let Some(target) = menu.target.clone() {
-            let sel_count = self.pane(side).selected_ids.len().max(1);
-            let transfer_label = match side {
-                PaneSide::Local => format!("Send to Device ({sel_count}) →"),
-                PaneSide::Device => format!("← Copy to Mac ({sel_count})"),
-            };
-            let target_open = target.clone();
-            let target_name = target.name.clone();
-            let target_path = match side {
-                PaneSide::Local => target.id.clone(),
-                PaneSide::Device => {
-                    let base = self.device_pane.path_string();
-                    if base.ends_with('/') {
-                        format!("{base}{}", target.name)
-                    } else {
-                        format!("{base}/{}", target.name)
-                    }
-                }
-            };
-            let reveal_path = PathBuf::from(&target.id);
-
-            container = container
-                .child(
-                    item_row(
-                        "ctx-open",
-                        if target.is_folder {
-                            "Open Folder".into()
-                        } else if side == PaneSide::Local {
-                            "Reveal in Finder".into()
-                        } else {
-                            "Download to Mac".into()
-                        },
-                        true,
-                        false,
+        if active_jobs > 0 && !self.transfer_drawer_open {
+            bar = bar.child(
+                row()
+                    .key("status-progress-pill")
+                    .label("Show active transfers")
+                    .center_y()
+                    .gap(6.0)
+                    .px(6.0)
+                    .py(1.5)
+                    .radius(4.0)
+                    .fill(theme.bg_badge)
+                    .hover_fill(theme.bg_row_hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(|this: &mut Self| {
+                        this.transfer_drawer_open = true;
+                    })
+                    .child(
+                        row()
+                            .size(64.0, 5.0)
+                            .radius(2.5)
+                            .fill(theme.bg_input)
+                            .clip_x()
+                            .child(el().h_full().w_frac(progress_frac).fill(theme.accent)),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.context_menu = None;
-                        this.open_entry(side, &target_open, cx);
-                    })),
-                )
-                .child(
-                    item_row("ctx-transfer", transfer_label, has_device, false).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            if has_device {
-                                this.transfer_selected_from(side, cx);
-                            }
-                        }),
+                    .child(
+                        text(format!("{active_jobs} running · {progress_pct}%"))
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(theme.text_primary)
+                            .nowrap()
+                            .a11y_hidden(),
                     ),
-                )
-                .when(target.is_folder, |el| {
-                    el.child(
-                        item_row(
-                            "ctx-sync-folder",
-                            "Sync Folder (Skip Same Size)".into(),
-                            has_device,
-                            false,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            if has_device {
-                                this.sync_selected_or_current(side, cx);
-                            }
-                        })),
-                    )
-                })
-                .child(div().my_1().h(px(1.0)).w_full().bg(theme.border))
-                .child(
-                    item_row("ctx-rename", "Rename…".into(), can_mutate, false).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            if can_mutate {
-                                this.start_rename(side, cx);
-                            }
-                        }),
-                    ),
-                )
-                .child(
-                    item_row(
-                        "ctx-delete",
-                        format!("Delete ({sel_count})…"),
-                        can_mutate,
-                        true,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.context_menu = None;
-                        if can_mutate {
-                            this.start_delete(side, cx);
-                        }
-                    })),
-                )
-                .child(div().my_1().h(px(1.0)).w_full().bg(theme.border))
-                .child(
-                    item_row("ctx-copy-name", "Copy Name".into(), true, false).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            cx.write_to_clipboard(ClipboardItem::new_string(target_name.clone()));
-                            this.status_message = Some(format!("Copied '{}'", target_name));
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    item_row("ctx-copy-path", "Copy Path".into(), true, false).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            cx.write_to_clipboard(ClipboardItem::new_string(target_path.clone()));
-                            this.status_message = Some("Copied path".into());
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .when(side == PaneSide::Local, |el| {
-                    el.child(
-                        item_row("ctx-reveal-finder", "Reveal in Finder".into(), true, false)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                reveal_in_file_manager(&reveal_path);
-                                cx.notify();
-                            })),
-                    )
-                });
-        } else {
-            let local_dir = self.local_pane.local_path.clone();
-            container = container
-                .child(
-                    item_row("ctx-new-folder", "New Folder…".into(), can_mutate, false).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            if can_mutate {
-                                this.start_new_folder(side, cx);
-                            }
-                        }),
-                    ),
-                )
-                .child(
-                    item_row("ctx-refresh", "Refresh".into(), true, false).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.context_menu = None;
-                            this.refresh_pane(side, cx);
-                        },
-                    )),
-                )
-                .child(
-                    item_row("ctx-select-all", "Select All".into(), true, false).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.context_menu = None;
-                            this.pane_mut(side).select_all();
-                            cx.notify();
-                        }),
-                    ),
-                )
-                .child(
-                    item_row(
-                        "ctx-toggle-hidden",
-                        if self.config.show_hidden {
-                            "Hide Dotfiles".into()
-                        } else {
-                            "Show Hidden Files".into()
-                        },
-                        true,
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.context_menu = None;
-                        this.toggle_show_hidden(cx);
-                    })),
-                )
-                .child(
-                    item_row(
-                        "ctx-sync-pane",
-                        "Sync Current Folder (Skip Same Size)".into(),
-                        has_device,
-                        false,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.context_menu = None;
-                        if has_device {
-                            this.sync_selected_or_current(side, cx);
-                        }
-                    })),
-                )
-                .when(side == PaneSide::Local, |el| {
-                    el.child(div().my_1().h(px(1.0)).w_full().bg(theme.border)).child(
-                        item_row("ctx-open-finder", "Reveal Folder in Finder".into(), true, false)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.context_menu = None;
-                                reveal_in_file_manager(&local_dir);
-                                cx.notify();
-                            })),
-                    )
-                });
+            );
         }
 
-        container.into_any_element()
-    }
-
-    fn render_column_menu(
-        &self,
-        pos: Point<Pixels>,
-        viewport: gpui::Size<Pixels>,
-        theme: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let menu_w = 188.0f32;
-        let menu_h = 176.0f32;
-        let max_x = (f32::from(viewport.width) - menu_w - 8.0).max(8.0);
-        let max_y = (f32::from(viewport.height) - menu_h - 8.0).max(8.0);
-        let left = f32::from(pos.x).clamp(8.0, max_x);
-        let top = f32::from(pos.y).clamp(8.0, max_y);
-        let cols = self.config.columns;
-
-        let check_row = |id: &'static str,
-                         label: &'static str,
-                         checked: bool,
-                         locked: bool| {
-            let mut row = div()
-                .id(id)
-                .px_2()
-                .py(px(4.0))
-                .rounded(px(4.0))
-                .flex()
-                .items_center()
-                .gap_2()
-                .text_size(px(11.5))
-                .text_color(if locked {
-                    theme.text_muted
-                } else {
-                    theme.text_primary
-                });
-            if !locked {
-                row = row.cursor_pointer().hover(|s| s.bg(theme.bg_row_hover));
-            }
-            row.child(
-                div()
-                    .w(px(12.0))
-                    .text_center()
-                    .text_color(if checked && !locked {
-                        theme.accent
-                    } else {
-                        theme.text_muted
-                    })
-                    .child(if checked { "✓" } else { "" }),
-            )
-            .child(div().flex_1().truncate().child(label))
-        };
-
-        div()
-            .id("column-selector-menu")
-            .absolute()
-            .top(px(top))
-            .left(px(left))
-            .w(px(menu_w))
-            .p_1p5()
-            .rounded(px(8.0))
-            .bg(theme.bg_popover)
-            .border_1()
-            .border_color(theme.border_focus)
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .px_2()
-                    .py(px(2.0))
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_muted)
-                    .child("Columns"),
-            )
-            .child(check_row("col-menu-name", "Name", true, true))
-            .child(
-                check_row("col-menu-size", "Size", cols.size, false).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.toggle_col_size(cx);
-                    },
-                )),
-            )
-            .child(
-                check_row("col-menu-modified", "Date Modified", cols.modified, false).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.toggle_col_modified(cx);
-                    }),
-                ),
-            )
-            .child(
-                check_row("col-menu-kind", "Kind", cols.kind, false).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.toggle_col_kind(cx);
-                    },
-                )),
-            )
-            .child(div().my_1().h(px(1.0)).w_full().bg(theme.border))
-            .child(
-                div()
-                    .id("col-menu-reset-widths")
-                    .px_2()
-                    .py(px(4.0))
-                    .rounded(px(4.0))
-                    .text_size(px(11.5))
-                    .text_color(theme.text_secondary)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.bg_row_hover).text_color(theme.text_primary))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.reset_column_widths(cx);
-                        this.column_menu_pos = None;
-                        cx.notify();
-                    }))
-                    .child("Reset Column Widths"),
-            )
-            .into_any_element()
-    }
-}
-
-impl Focusable for RustyMtpApp {
-    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl Render for RustyMtpApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = ThemeColors::for_mode_and_appearance(self.config.theme, window.appearance());
-        let viewport = window.viewport_size();
-        self.config.window_width = f32::from(viewport.width);
-        self.config.window_height = f32::from(viewport.height);
-        self.config.clamp();
-        let grid_cols = compute_grid_columns(&self.config, viewport);
-
-        let workspace: AnyElement = match self.config.pane_layout {
-            PaneLayout::LocalOnly => self.render_pane(PaneSide::Local, grid_cols, &theme, cx),
-            PaneLayout::DeviceOnly => self.render_pane(PaneSide::Device, grid_cols, &theme, cx),
-            PaneLayout::Dual => {
-                let (left_side, right_side) = if self.config.swapped {
-                    (PaneSide::Device, PaneSide::Local)
-                } else {
-                    (PaneSide::Local, PaneSide::Device)
-                };
-                let left_pct = (self.config.split_ratio * 100.0).clamp(20.0, 80.0);
-                let right_pct = 100.0 - left_pct;
-
-                div()
-                    .size_full()
-                    .flex()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .w(gpui::relative(left_pct / 100.0))
-                            .h_full()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(self.render_pane(left_side, grid_cols, &theme, cx)),
-                    )
-                    .child(
-                        div()
-                            .id("split-sash")
-                            .w(px(6.0))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_col_resize()
-                            .hover(|s| s.bg(theme.bg_row_hover))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.dragging_split = true;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(1.5))
-                                    .h(px(32.0))
-                                    .rounded(px(1.0))
-                                    .bg(theme.divider),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(gpui::relative(right_pct / 100.0))
-                            .h_full()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(self.render_pane(right_side, grid_cols, &theme, cx)),
-                    )
-                    .into_any_element()
-            }
-        };
-
-        div()
-            .id("root-window")
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .relative()
-            .flex()
-            .flex_col()
-            .bg(theme.bg_window)
-            .text_color(theme.text_primary)
-            .on_action(cx.listener(|_, _: &CloseWindowAction, window, _| {
-                window.remove_window();
-            }))
-            .on_action(cx.listener(|_, _: &MinimizeWindowAction, window, _| {
-                window.minimize_window();
-            }))
-            .on_action(cx.listener(|this, _: &NewFolderAction, _, cx| {
-                this.start_new_folder(this.active_pane, cx);
-            }))
-            .on_action(cx.listener(|this, _: &RenameAction, _, cx| {
-                this.start_rename(this.active_pane, cx);
-            }))
-            .on_action(cx.listener(Self::handle_delete_action))
-            .on_action(cx.listener(|this, _: &TransferSelectedAction, _, cx| {
-                this.transfer_selected_from(this.active_pane, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SyncSelectedAction, _, cx| {
-                this.sync_selected_or_current(this.active_pane, cx);
-            }))
-            .on_action(cx.listener(|this, _: &RefreshAction, _, cx| {
-                this.refresh_pane(this.active_pane, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FilterAction, _, cx| {
-                let pane = this.pane_mut(this.active_pane);
-                pane.filter_active = true;
-                pane.path_edit_active = false;
-                cx.notify();
-            }))
-            .on_action(cx.listener(Self::handle_select_all_action))
-            .on_action(cx.listener(Self::handle_copy_action))
-            .on_action(cx.listener(Self::handle_cut_action))
-            .on_action(cx.listener(Self::handle_paste_action))
-            .on_action(cx.listener(|this, _: &ToggleHiddenAction, _, cx| {
-                this.toggle_show_hidden(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSidebarAction, _, cx| {
-                this.toggle_sidebar(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleTransfersAction, _, cx| {
-                this.transfer_drawer_open = !this.transfer_drawer_open;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ToggleAppearanceAction, _, cx| {
-                this.column_menu_pos = None;
-                this.context_menu = None;
-                this.appearance_open = !this.appearance_open;
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ToggleThemeAction, _, cx| {
-                this.toggle_theme(cx);
-            }))
-            .on_action(cx.listener(|this, _: &CheckForUpdatesAction, _, cx| {
-                this.column_menu_pos = None;
-                this.context_menu = None;
-                this.appearance_open = true;
-                this.start_update_check(true);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ZoomInAction, _, cx| {
-                this.config.zoom_in();
-                this.save_config();
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ZoomOutAction, _, cx| {
-                this.config.zoom_out();
-                this.save_config();
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ResetScaleAction, _, cx| {
-                this.config.reset_scale();
-                this.save_config();
-                cx.notify();
-            }))
-            .on_key_down(cx.listener(Self::handle_key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.appearance_open
-                        || this.column_menu_pos.is_some()
-                        || this.context_menu.is_some()
-                    {
-                        this.appearance_open = false;
-                        this.column_menu_pos = None;
-                        this.context_menu = None;
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
-                if this.dragging_split {
-                    let win_w = f32::from(window.viewport_size().width).max(320.0);
-                    let sidebar_w = if this.config.show_sidebar { 164.0 } else { 0.0 };
-                    let avail = (win_w - sidebar_w).max(320.0);
-                    let x = (f32::from(ev.position.x) - sidebar_w).max(0.0);
-                    this.config.split_ratio = (x / avail).clamp(0.2, 0.8);
-                    cx.notify();
-                } else if let Some(col_drag) = this.dragging_col {
-                    let delta = f32::from(ev.position.x) - col_drag.start_x;
-                    let new_w = col_drag.start_width - delta;
-                    match col_drag.col {
-                        ResizeCol::Size => this.config.column_widths.size = new_w,
-                        ResizeCol::Modified => this.config.column_widths.modified = new_w,
-                        ResizeCol::Kind => this.config.column_widths.kind = new_w,
-                    }
-                    this.config.clamp();
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.dragging_split || this.dragging_col.is_some() {
-                        this.dragging_split = false;
-                        this.dragging_col = None;
-                        this.save_config();
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(render_toolbar(self, &theme, cx))
-            .when_some(
-                match &self.update_status {
-                    UpdateStatus::Available { latest, .. } if !self.update_banner_dismissed => {
-                        Some(latest.clone())
-                    }
-                    _ => None,
-                },
-                |el, latest| {
-                    el.child(
-                        div()
-                            .w_full()
-                            .px_3()
-                            .py_1()
-                            .bg(theme.bg_pane_header)
-                            .border_b_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(theme.text_primary)
-                                    .child(format!(
-                                        "Update available: rustyMTP {latest} (current: v{CURRENT_VERSION})"
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .id("banner-download-update")
-                                            .px_2()
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .bg(theme.accent)
-                                            .text_color(theme.accent_text)
-                                            .text_size(px(11.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(theme.accent_hover))
-                                            .on_click(cx.listener(|this, _, _, _| {
-                                                this.open_available_update();
-                                            }))
-                                            .child("Download ↗"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("banner-dismiss-update")
-                                            .px_1p5()
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_secondary)
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(theme.bg_row_hover))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.update_banner_dismissed = true;
-                                                cx.notify();
-                                            }))
-                                            .child("✕"),
-                                    ),
-                            ),
-                    )
-                },
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .p_1p5()
-                    .flex()
-                    .gap_1p5()
-                    .when(self.config.show_sidebar, |el| {
-                        el.child(render_sidebar(self, &theme, cx))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .h_full()
-                            .child(workspace),
-                    ),
-            )
-            .when(self.transfer_drawer_open, |el| {
-                el.child(render_transfer_drawer(self, &theme, cx))
-            })
-            .child(self.render_status_bar(&theme, cx))
-            .when(self.appearance_open, |el| {
-                let max_h = (f32::from(viewport.height) - 56.0).max(260.0);
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(40.0))
-                        .right(px(10.0))
-                        .child(render_settings_popover(self, max_h, &theme, cx)),
-                )
-            })
-            .when_some(self.column_menu_pos, |el, pos| {
-                el.child(self.render_column_menu(pos, viewport, &theme, cx))
-            })
-            .when_some(self.context_menu.as_ref(), |el, menu| {
-                el.child(self.render_context_menu(menu, viewport, &theme, cx))
-            })
-    }
-}
-
-fn build_drag_payload(app: &RustyMtpApp, side: PaneSide, clicked: &FileEntry) -> DragPayload {
-    let items = if app.pane(side).selected_ids.contains(&clicked.id) {
-        app.selected_drag_items(side)
-    } else {
-        vec![DragItem {
-            id: clicked.id.clone(),
-            handle: clicked.handle,
-            name: clicked.name.clone(),
-            is_folder: clicked.is_folder,
-            size: clicked.size,
-        }]
-    };
-    DragPayload {
-        source_side: side,
-        items,
-        position: Point::default(),
+        bar.child(
+            text(right)
+                .font(TextStyle::new(11.0, 400.0))
+                .color(theme.text_muted)
+                .nowrap(),
+        )
     }
 }
 
@@ -4056,19 +3826,25 @@ fn render_list_row(
     app: &RustyMtpApp,
     side: PaneSide,
     idx: usize,
-    entry: FileEntry,
-    selected: bool,
+    entry: &FileEntry,
     pane_active: bool,
-    cfg: &AppConfig,
     theme: &ThemeColors,
-    cx: &mut Context<RustyMtpApp>,
-) -> AnyElement {
+) -> El {
+    let cfg = &app.config;
     let row_h = cfg.row_height();
     let font_px = cfg.font_size;
     let icon_px = cfg.list_icon_size;
     let meta_font = (font_px - 1.0).max(10.0);
 
-    let bg = if selected {
+    let selected = app.pane(side).selected_ids.contains(&entry.id);
+    let is_folder_hover = app
+        .folder_drop_hover
+        .as_ref()
+        .is_some_and(|(s, id)| *s == side && id == &entry.id);
+
+    let bg = if is_folder_hover {
+        theme.accent.alpha(0.18)
+    } else if selected {
         if pane_active {
             theme.bg_row_selected
         } else {
@@ -4085,219 +3861,196 @@ fn render_list_row(
     } else {
         format_size(entry.size)
     };
-    let drag_payload = build_drag_payload(app, side, &entry);
-    let entry_for_open = entry.clone();
-    let entry_for_menu = entry.clone();
-    let folder_id_drop = entry.id.clone();
-    let folder_handle_drop = entry.handle;
-    let is_folder = entry.is_folder;
-    let tip_name: SharedString = entry.name.clone().into();
-    let tip_detail: Option<SharedString> = Some(
-        if entry.is_folder {
-            format!("Folder · {}", entry.modified_display)
-        } else {
-            format!(
-                "{} · {} · {}",
-                size_text, entry.modified_display, entry.kind_label
-            )
-        }
-        .into(),
-    );
-    let tip_theme = *theme;
-    let drop_accent = theme.accent;
-    let row_id: SharedString = format!(
-        "{}-{idx}",
-        match side {
-            PaneSide::Local => "lrow",
-            PaneSide::Device => "drow",
-        }
-    )
-    .into();
+    let tip = if entry.is_folder {
+        format!("{}\nFolder · {}", entry.name, entry.modified_display)
+    } else {
+        format!(
+            "{}\n{} · {} · {}",
+            entry.name, size_text, entry.modified_display, entry.kind_label
+        )
+    };
 
-    let mut row = div()
-        .id(row_id)
-        .h(px(row_h))
+    let entry_id = entry.id.clone();
+    let drag_id = entry.id.clone();
+    let press_id = entry.id.clone();
+    let open_id = entry.id.clone();
+    let menu_id = entry.id.clone();
+    let preview_label = if app.pane(side).selected_ids.contains(&entry.id)
+        && app.pane(side).selected_ids.len() > 1
+    {
+        format!("Copy {} items", app.pane(side).selected_ids.len())
+    } else {
+        format!("Copy '{}'", entry.name)
+    };
+
+    let mut row_el = row()
+        .key(side.row_key(&entry_id))
+        .role("listitem")
+        .label(entry.name.clone())
+        .h(row_h)
         .w_full()
-        .flex()
-        .items_center()
-        .overflow_hidden()
-        .px_2()
-        .gap_2()
-        .bg(bg)
-        .cursor_pointer()
-        .hover(|s| s.bg(if selected { bg } else { theme.bg_row_hover }))
-        .tooltip(move |_, cx| {
-            let detail = tip_detail.clone();
-            let text = tip_name.clone();
-            cx.new(|_| TextTooltip {
-                text,
-                detail,
-                theme: tip_theme,
+        .center_y()
+        .clip_x()
+        .px(8.0)
+        .gap(8.0)
+        .fill(bg)
+        .cursor(Cursor::Pointer)
+        .help(tip)
+        .on_drag_payload(move |this: &RustyMtpApp| this.drag_payload_for(side, &drag_id))
+        .drag_preview_label(preview_label)
+        .on_press(move |this: &mut RustyMtpApp, tx: &mut Tx| {
+            this.active_pane = side;
+            this.appearance_open = false;
+            let mods = tx.mods();
+            this.pane_mut(side)
+                .select_by_id(&press_id, mods.shift, mods.cmd || mods.ctrl);
+        })
+        .on_double_press(move |this: &mut RustyMtpApp, tx: &mut Tx| {
+            this.active_pane = side;
+            this.pane_mut(side).select_by_id(&open_id, false, false);
+            this.open_entry_by_id(side, &open_id, tx);
+        })
+        .on_secondary_press(move |this: &mut RustyMtpApp, press, tx| {
+            this.open_entry_context_menu(side, menu_id.clone(), press, tx);
+        });
+
+    if !selected {
+        row_el = row_el.hover_fill(theme.bg_row_hover);
+    }
+
+    if entry.is_folder {
+        let folder_id_hover = entry.id.clone();
+        let folder_id_drop = entry.id.clone();
+        let folder_handle_drop = entry.handle;
+        row_el = row_el
+            .accepts_payload(move |_: &RustyMtpApp, payload| {
+                payload
+                    .downcast_ref::<PaneDragData>()
+                    .is_some_and(|p| p.source_side != side)
             })
-            .into()
-        })
-        .on_drag(drag_payload, |payload: &DragPayload, position, _, cx| {
-            let p = payload.clone().with_position(position);
-            cx.new(|_| p)
-        })
-        .when(is_folder, |el| {
-            el.drag_over::<DragPayload>(move |style, payload: &DragPayload, _, _| {
-                if payload.source_side != side {
-                    style.bg(drop_accent.alpha(0.18))
+            .on_payload_hover(move |this: &mut RustyMtpApp, hover, _| {
+                if matches!(hover.phase(), rune::PayloadHoverPhase::Leave) {
+                    if this
+                        .folder_drop_hover
+                        .as_ref()
+                        .is_some_and(|(s, id)| *s == side && id == &folder_id_hover)
+                    {
+                        this.folder_drop_hover = None;
+                    }
                 } else {
-                    style
+                    this.folder_drop_hover = Some((side, folder_id_hover.clone()));
                 }
             })
-            .on_drop(cx.listener(move |this, payload: &DragPayload, _, cx| {
-                if payload.source_side != side {
-                    cx.stop_propagation();
+            .on_payload_drop_as(move |this: &mut RustyMtpApp, data: &PaneDragData, _, _| {
+                this.pane_drop_hover = None;
+                this.folder_drop_hover = None;
+                if data.source_side != side {
                     match side {
-                        PaneSide::Local => {
-                            this.enqueue_transfers_with_options(
-                                payload.source_side,
-                                payload.items.clone(),
-                                Some(PathBuf::from(&folder_id_drop)),
-                                None,
-                                this.config.conflict_policy,
-                                cx,
-                            );
-                        }
-                        PaneSide::Device => {
-                            this.enqueue_transfers_with_options(
-                                payload.source_side,
-                                payload.items.clone(),
-                                None,
-                                Some(folder_handle_drop),
-                                this.config.conflict_policy,
-                                cx,
-                            );
-                        }
+                        PaneSide::Local => this.enqueue_transfers_with_options(
+                            data.source_side,
+                            data.items.clone(),
+                            Some(PathBuf::from(&folder_id_drop)),
+                            None,
+                            this.config.conflict_policy,
+                        ),
+                        PaneSide::Device => this.enqueue_transfers_with_options(
+                            data.source_side,
+                            data.items.clone(),
+                            None,
+                            Some(folder_handle_drop),
+                            this.config.conflict_policy,
+                        ),
                     }
                 }
-            }))
-        })
-        .when(is_folder && side == PaneSide::Device, |el| {
-            el.drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style.bg(drop_accent.alpha(0.18))
-            })
-            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
-                cx.stop_propagation();
-                this.enqueue_external_uploads(&paths.0, Some(folder_handle_drop), cx);
-            }))
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                this.active_pane = side;
-                this.appearance_open = false;
-                this.column_menu_pos = None;
-                this.context_menu = None;
-                window.focus(&this.focus_handle, cx);
-                if ev.click_count >= 2 {
-                    this.pane_mut(side).select_single(idx);
-                    this.open_entry(side, &entry_for_open, cx);
-                    return;
-                }
-                if ev.modifiers.shift {
-                    this.pane_mut(side).select_range(idx);
-                } else if ev.modifiers.platform || ev.modifiers.control {
-                    this.pane_mut(side).toggle_select(idx);
-                } else {
-                    this.pane_mut(side).select_single(idx);
-                }
-                cx.notify();
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                this.active_pane = side;
-                this.appearance_open = false;
-                this.column_menu_pos = None;
-                if !this.pane(side).selected_ids.contains(&entry_for_menu.id) {
-                    this.pane_mut(side).select_single(idx);
-                }
-                this.context_menu = Some(ContextMenuState {
-                    pos: ev.position,
-                    side,
-                    target: Some(entry_for_menu.clone()),
+            });
+
+        if side == PaneSide::Device {
+            let folder_id_ext = entry.id.clone();
+            row_el = row_el
+                .on_drop_hover(move |this: &mut RustyMtpApp, over, _| {
+                    if over {
+                        this.folder_drop_hover = Some((PaneSide::Device, folder_id_ext.clone()));
+                    } else if this
+                        .folder_drop_hover
+                        .as_ref()
+                        .is_some_and(|(s, id)| *s == PaneSide::Device && id == &folder_id_ext)
+                    {
+                        this.folder_drop_hover = None;
+                    }
+                })
+                .on_drop_files(move |this: &mut RustyMtpApp, files, _| {
+                    this.pane_drop_hover = None;
+                    this.folder_drop_hover = None;
+                    this.enqueue_external_uploads(files, Some(folder_handle_drop));
                 });
-                window.focus(&this.focus_handle, cx);
-                cx.notify();
-            }),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap_2()
-                .overflow_hidden()
-                .child(render_file_icon(entry.kind, icon_px, theme))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis_middle()
-                        .text_size(px(font_px))
-                        .text_color(theme.text_primary)
-                        .font_weight(if entry.is_folder {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .child(entry.name),
-                ),
-        );
+        }
+    }
+
+    let name_weight = if entry.is_folder { 500.0 } else { 400.0 };
+    row_el = row_el.child(
+        row()
+            .grow(1.0)
+            .min_w(0.0)
+            .center_y()
+            .gap(8.0)
+            .clip_x()
+            .child(render_file_icon(entry.kind, icon_px, theme))
+            .child(
+                text(entry.name.clone())
+                    .font(TextStyle::new(font_px, name_weight))
+                    .color(theme.text_primary)
+                    .truncate_middle()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .a11y_hidden(),
+            ),
+    );
 
     if cfg.columns.size {
-        let mut cell = div()
-            .w(px(cfg.column_widths.size))
-            .flex_shrink_0()
-            .truncate()
-            .text_right()
-            .text_size(px(meta_font))
-            .text_color(theme.text_secondary);
+        let mut st = TextStyle::new(meta_font, 400.0);
         if cfg.mono_numbers {
-            cell = cell.font_family("Menlo");
+            st = st.mono();
         }
-        row = row.child(cell.child(size_text));
+        row_el = row_el.child(
+            text(size_text)
+                .w(cfg.column_widths.size)
+                .align(Align::End)
+                .font(st)
+                .color(theme.text_secondary)
+                .truncate()
+                .a11y_hidden(),
+        );
     }
 
     if cfg.columns.modified {
-        let mut cell = div()
-            .w(px(cfg.column_widths.modified))
-            .flex_shrink_0()
-            .truncate()
-            .text_right()
-            .text_size(px(meta_font))
-            .text_color(theme.text_muted);
+        let mut st = TextStyle::new(meta_font, 400.0);
         if cfg.mono_numbers {
-            cell = cell.font_family("Menlo");
+            st = st.mono();
         }
-        row = row.child(cell.child(entry.modified_display));
-    }
-
-    if cfg.columns.kind {
-        row = row.child(
-            div()
-                .w(px(cfg.column_widths.kind))
-                .flex_shrink_0()
+        row_el = row_el.child(
+            text(entry.modified_display.clone())
+                .w(cfg.column_widths.modified)
+                .align(Align::End)
+                .font(st)
+                .color(theme.text_muted)
                 .truncate()
-                .text_right()
-                .text_size(px(meta_font))
-                .text_color(theme.text_muted)
-                .child(entry.kind_label),
+                .a11y_hidden(),
         );
     }
 
-    row = row.child(div().w(px(20.0)).flex_shrink_0());
+    if cfg.columns.kind {
+        row_el = row_el.child(
+            text(entry.kind_label.clone())
+                .w(cfg.column_widths.kind)
+                .align(Align::End)
+                .font(TextStyle::new(meta_font, 400.0))
+                .color(theme.text_muted)
+                .truncate()
+                .a11y_hidden(),
+        );
+    }
 
-    row.into_any_element()
+    row_el.child(el().w(20.0))
 }
 
 fn render_grid_row(
@@ -4307,8 +4060,7 @@ fn render_grid_row(
     grid_cols: usize,
     pane_active: bool,
     theme: &ThemeColors,
-    cx: &mut Context<RustyMtpApp>,
-) -> AnyElement {
+) -> El {
     let cols = grid_cols.max(1);
     let pane = app.pane(side);
     let cfg = &app.config;
@@ -4317,10 +4069,16 @@ fn render_grid_row(
     let font_px = cfg.font_size;
     let tile_h = (icon_px + font_px * 2.4 + 24.0).round();
 
-    let mut tiles = Vec::with_capacity(cols);
-    for col in 0..cols {
-        let idx = start + col;
-        if let Some(entry) = pane.visible_entries.get(idx).cloned() {
+    let mut tiles = row()
+        .key(format!("{}-grow-{row_idx}", side.row_key_prefix()))
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .gap(8.0);
+
+    for col_idx in 0..cols {
+        let idx = start + col_idx;
+        if let Some(entry) = pane.visible_entries.get(idx) {
             let selected = pane.selected_ids.contains(&entry.id);
             let bg = if selected {
                 if pane_active {
@@ -4331,221 +4089,316 @@ fn render_grid_row(
             } else {
                 theme.bg_pane_header
             };
-            let drag_payload = build_drag_payload(app, side, &entry);
-            let entry_for_open = entry.clone();
-            let entry_for_menu = entry.clone();
-            let tip_name: SharedString = entry.name.clone().into();
-            let tip_detail: Option<SharedString> = Some(
-                if entry.is_folder {
-                    "Folder".to_owned()
-                } else {
-                    format!("{} · {}", format_size(entry.size), entry.kind_label)
-                }
-                .into(),
-            );
-            let tip_theme = *theme;
-            let tile_id: SharedString = format!(
-                "{}-tile-{idx}",
-                match side {
-                    PaneSide::Local => "l",
-                    PaneSide::Device => "d",
-                }
-            )
-            .into();
+            let tip = if entry.is_folder {
+                format!("{}\nFolder", entry.name)
+            } else {
+                format!("{}\n{} · {}", entry.name, format_size(entry.size), entry.kind_label)
+            };
+            let drag_id = entry.id.clone();
+            let press_id = entry.id.clone();
+            let open_id = entry.id.clone();
+            let menu_id = entry.id.clone();
+            let preview_label = if pane.selected_ids.contains(&entry.id)
+                && pane.selected_ids.len() > 1
+            {
+                format!("Copy {} items", pane.selected_ids.len())
+            } else {
+                format!("Copy '{}'", entry.name)
+            };
 
-            tiles.push(
-                div()
-                    .id(tile_id)
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(tile_h))
-                    .p_2()
-                    .rounded(px(6.0))
-                    .bg(bg)
-                    .border_1()
-                    .border_color(if selected {
+            let mut tile = col()
+                .key(side.row_key(&entry.id))
+                .role("listitem")
+                .label(entry.name.clone())
+                .grow(1.0)
+                .min_w(0.0)
+                .h(tile_h)
+                .padding(8.0)
+                .radius(6.0)
+                .fill(bg)
+                .border(
+                    1.0,
+                    if selected {
                         theme.border_focus
                     } else {
                         theme.border
-                    })
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .overflow_hidden()
-                    .gap_1p5()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(if selected { bg } else { theme.bg_row_hover }))
-                    .tooltip(move |_, cx| {
-                        let detail = tip_detail.clone();
-                        let text = tip_name.clone();
-                        cx.new(|_| TextTooltip {
-                            text,
-                            detail,
-                            theme: tip_theme,
-                        })
-                        .into()
-                    })
-                    .on_drag(drag_payload, |payload: &DragPayload, position, _, cx| {
-                        let p = payload.clone().with_position(position);
-                        cx.new(|_| p)
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            this.active_pane = side;
-                            this.appearance_open = false;
-                            this.column_menu_pos = None;
-                            this.context_menu = None;
-                            window.focus(&this.focus_handle, cx);
-                            if ev.click_count >= 2 {
-                                this.pane_mut(side).select_single(idx);
-                                this.open_entry(side, &entry_for_open, cx);
-                                return;
-                            }
-                            if ev.modifiers.shift {
-                                this.pane_mut(side).select_range(idx);
-                            } else if ev.modifiers.platform || ev.modifiers.control {
-                                this.pane_mut(side).toggle_select(idx);
-                            } else {
-                                this.pane_mut(side).select_single(idx);
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.active_pane = side;
-                            this.appearance_open = false;
-                            this.column_menu_pos = None;
-                            if !this.pane(side).selected_ids.contains(&entry_for_menu.id) {
-                                this.pane_mut(side).select_single(idx);
-                            }
-                            this.context_menu = Some(ContextMenuState {
-                                pos: ev.position,
-                                side,
-                                target: Some(entry_for_menu.clone()),
-                            });
-                            window.focus(&this.focus_handle, cx);
-                            cx.notify();
-                        }),
-                    )
-                    .child(render_file_icon(entry.kind, icon_px, theme))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis_middle()
-                            .text_center()
-                            .text_size(px(font_px))
-                            .text_color(theme.text_primary)
-                            .child(entry.name),
-                    )
-                    .into_any_element(),
-            );
+                    },
+                )
+                .center()
+                .gap(6.0)
+                .clip_soft(0.0)
+                .cursor(Cursor::Pointer)
+                .help(tip)
+                .on_drag_payload(move |this: &RustyMtpApp| this.drag_payload_for(side, &drag_id))
+                .drag_preview_label(preview_label)
+                .on_press(move |this: &mut RustyMtpApp, tx: &mut Tx| {
+                    this.active_pane = side;
+                    this.appearance_open = false;
+                    let mods = tx.mods();
+                    this.pane_mut(side)
+                        .select_by_id(&press_id, mods.shift, mods.cmd || mods.ctrl);
+                })
+                .on_double_press(move |this: &mut RustyMtpApp, tx: &mut Tx| {
+                    this.active_pane = side;
+                    this.pane_mut(side).select_by_id(&open_id, false, false);
+                    this.open_entry_by_id(side, &open_id, tx);
+                })
+                .on_secondary_press(move |this: &mut RustyMtpApp, press, tx| {
+                    this.open_entry_context_menu(side, menu_id.clone(), press, tx);
+                })
+                .child(render_file_icon(entry.kind, icon_px, theme))
+                .child(
+                    text(entry.name.clone())
+                        .w_full()
+                        .min_w(0.0)
+                        .align(Align::Center)
+                        .font(TextStyle::new(font_px, 400.0))
+                        .color(theme.text_primary)
+                        .truncate_middle()
+                        .a11y_hidden(),
+                );
+            if !selected {
+                tile = tile.hover_fill(theme.bg_row_hover);
+            }
+            tiles = tiles.child(tile);
         } else {
-            tiles.push(div().flex_1().min_w_0().into_any_element());
+            tiles = tiles.child(el().grow(1.0).min_w(0.0));
         }
     }
 
-    div()
-        .id(SharedString::from(format!(
-            "{}-grow-{row_idx}",
-            match side {
-                PaneSide::Local => "l",
-                PaneSide::Device => "d",
-            }
-        )))
-        .w_full()
-        .px_2()
-        .py_1()
-        .flex()
-        .gap_2()
-        .children(tiles)
-        .into_any_element()
+    tiles
 }
 
 fn nav_icon_btn(
-    id: SharedString,
+    key: String,
     label: &'static str,
     enabled: bool,
     theme: &ThemeColors,
-) -> gpui::Stateful<gpui::Div> {
-    let mut el = div()
-        .id(id)
-        .px_1p5()
-        .py(px(1.5))
-        .rounded(px(4.0))
-        .bg(theme.bg_badge)
-        .text_size(px(11.5))
-        .text_color(if enabled {
-            theme.text_primary
-        } else {
-            theme.text_muted
-        });
+    on_press: impl Fn(&mut RustyMtpApp, &mut Tx) + 'static,
+) -> El {
+    let mut btn = row()
+        .key(key)
+        .label(label)
+        .px(6.0)
+        .py(1.5)
+        .radius(4.0)
+        .fill(theme.bg_badge)
+        .on_press(move |this: &mut RustyMtpApp, tx: &mut Tx| {
+            if enabled {
+                on_press(this, tx);
+            }
+        })
+        .child(
+            text(label)
+                .font(TextStyle::new(11.5, 400.0))
+                .color(if enabled {
+                    theme.text_primary
+                } else {
+                    theme.text_muted
+                })
+                .a11y_hidden(),
+        );
     if enabled {
-        el = el.cursor_pointer().hover(|s| s.bg(theme.bg_row_hover));
+        btn = btn
+            .cursor(Cursor::Pointer)
+            .hover_fill(theme.bg_row_hover);
     }
-    el.child(label)
+    btn
 }
 
 fn small_action_btn(
-    id: SharedString,
-    label: impl Into<SharedString>,
+    key: String,
+    label: impl Into<String>,
     enabled: bool,
     theme: &ThemeColors,
-) -> gpui::Stateful<gpui::Div> {
-    let mut el = div()
-        .id(id)
-        .px_1p5()
-        .py(px(1.5))
-        .rounded(px(4.0))
-        .bg(theme.bg_badge)
-        .text_size(px(11.0))
-        .text_color(if enabled {
-            theme.text_secondary
-        } else {
-            theme.text_muted
-        });
+    on_press: impl Fn(&mut RustyMtpApp, &mut Tx) + 'static,
+) -> El {
+    let label = label.into();
+    let mut btn = row()
+        .key(key)
+        .label(label.clone())
+        .px(6.0)
+        .py(1.5)
+        .radius(4.0)
+        .fill(theme.bg_badge)
+        .on_press(move |this: &mut RustyMtpApp, tx: &mut Tx| {
+            if enabled {
+                on_press(this, tx);
+            }
+        })
+        .child(
+            text(label)
+                .font(TextStyle::new(11.0, 400.0))
+                .color(if enabled {
+                    theme.text_secondary
+                } else {
+                    theme.text_muted
+                })
+                .nowrap()
+                .a11y_hidden(),
+        );
     if enabled {
-        el = el
-            .cursor_pointer()
-            .hover(|s| s.bg(theme.bg_row_hover).text_color(theme.text_primary));
+        btn = btn
+            .cursor(Cursor::Pointer)
+            .hover_fill(theme.bg_row_hover);
     }
-    el.child(label.into())
+    btn
 }
 
-fn col_resize_handle(
-    id: SharedString,
-    col: ResizeCol,
-    start_width: f32,
+#[allow(clippy::too_many_arguments)]
+fn header_col_with_resizer(
+    col_key: String,
+    resizer_key: String,
+    width: f32,
+    label: String,
+    resize_col: ResizeCol,
+    side: PaneSide,
+    sort_key: SortKey,
     theme: &ThemeColors,
-    cx: &mut Context<RustyMtpApp>,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .w(px(6.0))
-        .h(px(14.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_col_resize()
-        .hover(|s| s.bg(theme.bg_row_hover))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                this.dragging_col = Some(ColumnDrag {
-                    col,
-                    start_x: f32::from(ev.position.x),
-                    start_width,
-                });
-                cx.notify();
-            }),
+) -> El {
+    let current_width = width;
+    row()
+        .w(width)
+        .center_y()
+        .clip_x()
+        .child(
+            row()
+                .key(resizer_key)
+                .label("Resize column")
+                .size(6.0, 14.0)
+                .center()
+                .hover_fill(theme.bg_row_hover)
+                .cursor(Cursor::ResizeColumn)
+                .on_drag(move |this: &mut RustyMtpApp, drag, _| match drag.phase {
+                    Phase::Down => {
+                        drag.data = current_width;
+                    }
+                    Phase::Move | Phase::Up => {
+                        let new_w = drag.data - drag.dx;
+                        match resize_col {
+                            ResizeCol::Size => this.config.column_widths.size = new_w,
+                            ResizeCol::Modified => this.config.column_widths.modified = new_w,
+                            ResizeCol::Kind => this.config.column_widths.kind = new_w,
+                        }
+                        this.config.clamp();
+                        if drag.phase == Phase::Up {
+                            this.save_config();
+                        }
+                    }
+                })
+                .child(el().size(1.0, 10.0).fill(theme.divider)),
         )
-        .child(div().w(px(1.0)).h(px(10.0)).bg(theme.divider))
+        .child(
+            row()
+                .key(col_key)
+                .label(label.clone())
+                .grow(1.0)
+                .min_w(0.0)
+                .justify_end()
+                .cursor(Cursor::Pointer)
+                .on_press(move |this: &mut RustyMtpApp| this.set_sort(side, sort_key))
+                .child(
+                    text(label)
+                        .align(Align::End)
+                        .font(TextStyle::new(11.0, 600.0))
+                        .color(theme.text_secondary)
+                        .truncate()
+                        .w_full()
+                        .a11y_hidden(),
+                ),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use super::*;
+
+    fn test_app() -> RustyMtpApp {
+        let mut app = RustyMtpApp::new(false, true);
+        RustyMtpApp::apply_mock_scene(&mut app);
+        app
+    }
+
+    #[test]
+    fn headless_runtime_renders_mock_scene_and_toggles_ui_controls() {
+        let mut rt = Runtime::new(
+            test_app(),
+            RustyMtpApp::view,
+            (1280.0, 780.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        assert!(rt.find("top-toolbar").is_some());
+        assert!(rt.find("places-sidebar").is_some());
+        assert!(rt.find("pane-local").is_some());
+        assert!(rt.find("pane-device").is_some());
+        assert!(!rt.state.appearance_open);
+
+        // Toggle Settings popover open via Settings button
+        let (x, y) = rt.find("settings-popover-btn").expect("settings button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.appearance_open);
+        assert!(rt.find("settings-popover").is_some());
+
+        // Toggle Mock Device checkbox off/on
+        assert!(rt.state.config.show_mock_device);
+        let (cx, cy) = rt.find("chk-show-mock").expect("show mock checkbox");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(0.0);
+        assert!(!rt.state.config.show_mock_device);
+
+        // Switch theme to Light
+        let (lx, ly) = rt.find("theme-light").expect("theme light button");
+        rt.pointer_down(lx, ly);
+        rt.pointer_up(lx, ly);
+        rt.frame(0.0);
+        assert_eq!(rt.state.config.theme, ThemeMode::Light);
+
+        // Close Settings popover cleanly before clicking toolbar controls
+        let (clx, cly) = rt.find("close-settings").expect("close settings button");
+        rt.pointer_down(clx, cly);
+        rt.pointer_up(clx, cly);
+        rt.frame(0.0);
+        assert!(!rt.state.appearance_open);
+
+        // Collapse Places sidebar
+        let (sx, sy) = rt.find("toggle-sidebar").expect("places button");
+        rt.pointer_down(sx, sy);
+        rt.pointer_up(sx, sy);
+        rt.frame(0.0);
+        assert!(!rt.state.config.show_sidebar);
+        assert!(rt.find("places-sidebar").is_none());
+    }
+
+    #[test]
+    fn headless_runtime_supports_grid_mode_and_transfer_drawer() {
+        let mut rt = Runtime::new(
+            test_app(),
+            RustyMtpApp::view,
+            (1280.0, 780.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        let (gx, gy) = rt.find("view-grid").expect("grid button");
+        rt.pointer_down(gx, gy);
+        rt.pointer_up(gx, gy);
+        rt.frame(0.0);
+        assert_eq!(rt.state.config.view_mode, ViewMode::Grid);
+        assert!(rt.find("grid-local").is_some());
+        assert!(rt.find("grid-device").is_some());
+
+        let (tx_x, tx_y) = rt.find("toggle-transfers").expect("transfers button");
+        rt.pointer_down(tx_x, tx_y);
+        rt.pointer_up(tx_x, tx_y);
+        rt.frame(0.0);
+        assert!(rt.state.transfer_drawer_open);
+        assert!(rt.find("transfer-drawer").is_some());
+    }
 }

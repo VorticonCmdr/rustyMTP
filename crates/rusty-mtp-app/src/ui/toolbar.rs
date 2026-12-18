@@ -1,6 +1,5 @@
-use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+use rune::{
+    Align, ColorScheme, Cursor, El, ScrollSpec, TextStyle, Tx, col, row, text,
 };
 
 use crate::config::{DensityPreset, PaneLayout, ThemeMode, ViewMode};
@@ -8,12 +7,13 @@ use crate::theme::ThemeColors;
 use crate::ui::app::RustyMtpApp;
 use crate::updater::{CURRENT_VERSION, UpdateStatus};
 
-fn pill_button(
-    id: &'static str,
+pub fn pill_button(
+    key: &'static str,
     label: &str,
     active: bool,
     theme: &ThemeColors,
-) -> gpui::Stateful<gpui::Div> {
+    on_press: impl Fn(&mut RustyMtpApp, &mut Tx) + 'static,
+) -> El {
     let bg = if active { theme.accent } else { theme.bg_badge };
     let fg = if active {
         theme.accent_text
@@ -26,72 +26,72 @@ fn pill_button(
         theme.bg_row_hover
     };
 
-    div()
-        .id(id)
-        .px_2()
-        .py(px(3.0))
-        .rounded(px(4.0))
-        .bg(bg)
-        .text_color(fg)
-        .text_size(px(11.5))
-        .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .child(label.to_owned())
+    row()
+        .key(key)
+        .label(label)
+        .focusable(true)
+        .px(8.0)
+        .py(3.0)
+        .radius(4.0)
+        .fill(bg)
+        .hover_fill(hover_bg)
+        .cursor(Cursor::Pointer)
+        .center_y()
+        .on_press(on_press)
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(11.5, 400.0))
+                .color(fg)
+                .nowrap()
+                .a11y_hidden(),
+        )
 }
 
-fn render_checkbox_row<F>(
-    id: &'static str,
+fn render_checkbox_row(
+    key: &'static str,
     label: &str,
     checked: bool,
     theme: &ThemeColors,
-    cx: &mut Context<RustyMtpApp>,
-    on_toggle: F,
-) -> gpui::Stateful<gpui::Div>
-where
-    F: Fn(&mut RustyMtpApp, &mut Context<RustyMtpApp>) + 'static,
-{
-    div()
-        .id(id)
-        .px_1p5()
-        .py(px(4.0))
-        .rounded(px(5.0))
-        .flex()
-        .items_center()
-        .gap_2()
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.bg_row_hover))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            on_toggle(this, cx);
-        }))
+    on_toggle: impl Fn(&mut RustyMtpApp, &mut Tx) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("checkbox")
+        .label(label)
+        .focusable(true)
+        .w_full()
+        .px(6.0)
+        .py(4.0)
+        .radius(5.0)
+        .center_y()
+        .gap(8.0)
+        .hover_fill(theme.bg_row_hover)
+        .cursor(Cursor::Pointer)
+        .on_press(on_toggle)
         .child(
-            div()
-                .w(px(15.0))
-                .h(px(15.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(if checked { theme.accent } else { theme.border_focus })
-                .bg(if checked { theme.accent } else { theme.bg_input })
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(10.0))
-                .text_color(theme.accent_text)
-                .child(if checked { "✓" } else { "" }),
+            row()
+                .size(15.0, 15.0)
+                .radius(4.0)
+                .border(1.0, if checked { theme.accent } else { theme.border_focus })
+                .fill(if checked { theme.accent } else { theme.bg_input })
+                .center()
+                .child(
+                    text(if checked { "✓" } else { "" })
+                        .font(TextStyle::new(10.0, 600.0))
+                        .color(theme.accent_text)
+                        .a11y_hidden(),
+                ),
         )
         .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(theme.text_primary)
-                .child(label.to_owned()),
+            text(label.to_owned())
+                .font(TextStyle::new(11.5, 400.0))
+                .color(theme.text_primary)
+                .a11y_hidden(),
         )
 }
 
-/// Render the compact top toolbar (~36px).
-pub fn render_toolbar(
-    app: &RustyMtpApp,
-    theme: &ThemeColors,
-    cx: &mut Context<RustyMtpApp>,
-) -> AnyElement {
+/// Render the compact top toolbar (~36 pt).
+pub fn render_toolbar(app: &RustyMtpApp, theme: &ThemeColors) -> El {
     let cfg = &app.config;
 
     let active_transfers = app
@@ -114,163 +114,122 @@ pub fn render_toolbar(
         "⚙ Settings"
     };
 
-    div()
-        .h(px(36.0))
+    let left_group = row()
+        .center_y()
+        .gap(8.0)
+        .child(
+            text("rustyMTP")
+                .font(TextStyle::new(12.5, 600.0))
+                .color(theme.text_primary)
+                .mr(4.0)
+                .nowrap(),
+        )
+        .child(pill_button(
+            "toggle-sidebar",
+            "Places",
+            cfg.show_sidebar,
+            theme,
+            |this, _| this.toggle_sidebar(),
+        ))
+        .child(
+            row()
+                .center_y()
+                .gap(4.0)
+                .child(pill_button(
+                    "layout-dual",
+                    "Dual",
+                    cfg.pane_layout == PaneLayout::Dual,
+                    theme,
+                    |this, _| this.set_pane_layout(PaneLayout::Dual),
+                ))
+                .child(pill_button(
+                    "layout-local",
+                    "Mac",
+                    cfg.pane_layout == PaneLayout::LocalOnly,
+                    theme,
+                    |this, _| this.set_pane_layout(PaneLayout::LocalOnly),
+                ))
+                .child(pill_button(
+                    "layout-device",
+                    "Device",
+                    cfg.pane_layout == PaneLayout::DeviceOnly,
+                    theme,
+                    |this, _| this.set_pane_layout(PaneLayout::DeviceOnly),
+                )),
+        )
+        .child(pill_button(
+            "swap-panes",
+            "⇄ Swap",
+            cfg.swapped,
+            theme,
+            |this, _| this.toggle_swap_panes(),
+        ));
+
+    let right_group = row()
+        .center_y()
+        .gap(6.0)
+        .child(pill_button(
+            "view-list",
+            "List",
+            cfg.view_mode == ViewMode::List,
+            theme,
+            |this, _| this.set_view_mode(ViewMode::List),
+        ))
+        .child(pill_button(
+            "view-grid",
+            "Grid",
+            cfg.view_mode == ViewMode::Grid,
+            theme,
+            |this, _| this.set_view_mode(ViewMode::Grid),
+        ))
+        .child(pill_button(
+            "toggle-hidden",
+            ".* Hidden",
+            cfg.show_hidden,
+            theme,
+            |this, _| this.toggle_show_hidden(),
+        ))
+        .child(pill_button(
+            "refresh-all",
+            "↻ Refresh",
+            false,
+            theme,
+            |this, _| this.refresh_both_panes(),
+        ))
+        .child(pill_button(
+            "toggle-transfers",
+            &transfers_label,
+            app.transfer_drawer_open || active_transfers > 0,
+            theme,
+            |this, _| {
+                this.transfer_drawer_open = !this.transfer_drawer_open;
+            },
+        ))
+        .child(pill_button(
+            "settings-popover-btn",
+            settings_label,
+            app.appearance_open || has_update,
+            theme,
+            |this, _| {
+                this.appearance_open = !this.appearance_open;
+            },
+        ));
+
+    row()
+        .key("top-toolbar")
+        .h(36.0)
         .w_full()
-        .flex()
-        .items_center()
+        .center_y()
         .justify_between()
-        .px_2p5()
-        .bg(theme.bg_toolbar)
-        .border_b_1()
-        .border_color(theme.border)
-        .child(
-            // Left group: app title + pane layout + swap
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .mr_1()
-                        .child("rustyMTP"),
-                )
-                .child(
-                    pill_button("toggle-sidebar", "Places", cfg.show_sidebar, theme).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_sidebar(cx);
-                        }),
-                    ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            pill_button(
-                                "layout-dual",
-                                "Dual",
-                                cfg.pane_layout == PaneLayout::Dual,
-                                theme,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_pane_layout(PaneLayout::Dual, cx);
-                            })),
-                        )
-                        .child(
-                            pill_button(
-                                "layout-local",
-                                "Mac",
-                                cfg.pane_layout == PaneLayout::LocalOnly,
-                                theme,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_pane_layout(PaneLayout::LocalOnly, cx);
-                            })),
-                        )
-                        .child(
-                            pill_button(
-                                "layout-device",
-                                "Device",
-                                cfg.pane_layout == PaneLayout::DeviceOnly,
-                                theme,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_pane_layout(PaneLayout::DeviceOnly, cx);
-                            })),
-                        ),
-                )
-                .child(
-                    pill_button("swap-panes", "⇄ Swap", cfg.swapped, theme).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_swap_panes(cx);
-                        }),
-                    ),
-                ),
-        )
-        .child(
-            // Right group: view mode, hidden, refresh, transfers, unified settings button
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    pill_button(
-                        "view-list",
-                        "List",
-                        cfg.view_mode == ViewMode::List,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_view_mode(ViewMode::List, cx);
-                    })),
-                )
-                .child(
-                    pill_button(
-                        "view-grid",
-                        "Grid",
-                        cfg.view_mode == ViewMode::Grid,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_view_mode(ViewMode::Grid, cx);
-                    })),
-                )
-                .child(
-                    pill_button("toggle-hidden", ".* Hidden", cfg.show_hidden, theme).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_show_hidden(cx);
-                        }),
-                    ),
-                )
-                .child(
-                    pill_button("refresh-all", "↻ Refresh", false, theme).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.refresh_both_panes(cx);
-                        },
-                    )),
-                )
-                .child(
-                    pill_button(
-                        "toggle-transfers",
-                        &transfers_label,
-                        app.transfer_drawer_open || active_transfers > 0,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.transfer_drawer_open = !this.transfer_drawer_open;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    pill_button(
-                        "settings-popover-btn",
-                        settings_label,
-                        app.appearance_open || has_update,
-                        theme,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.column_menu_pos = None;
-                        this.context_menu = None;
-                        this.appearance_open = !this.appearance_open;
-                        cx.notify();
-                    })),
-                ),
-        )
-        .into_any_element()
+        .px(10.0)
+        .fill(theme.bg_toolbar)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .child(left_group)
+        .child(right_group)
 }
 
 /// Render the unified Settings popover menu (Theme, Display & Density, Columns, Mock Device, Updates).
-pub fn render_settings_popover(
-    app: &RustyMtpApp,
-    max_height: f32,
-    theme: &ThemeColors,
-    cx: &mut Context<RustyMtpApp>,
-) -> AnyElement {
+pub fn render_settings_popover(app: &RustyMtpApp, max_height: f32, theme: &ThemeColors) -> El {
     let cfg = &app.config;
     let update_is_checking = matches!(app.update_status, UpdateStatus::Checking);
     let update_available = matches!(app.update_status, UpdateStatus::Available { .. });
@@ -295,130 +254,122 @@ pub fn render_settings_popover(
         ),
     };
 
-    div()
-        .id("settings-popover")
-        .w(px(364.0))
-        .max_h(px(max_height))
-        .overflow_y_scroll()
-        .p_3()
-        .rounded(px(8.0))
-        .bg(theme.bg_popover)
-        .border_1()
-        .border_color(theme.border_focus)
-        .shadow_lg()
-        .flex()
-        .flex_col()
-        .gap_2p5()
-        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
+    let mut theme_pills = row().gap(4.0);
+    for (mode, key, label, scheme) in [
+        (ThemeMode::System, "theme-auto", "◐ Auto", ColorScheme::System),
+        (ThemeMode::Light, "theme-light", "☀ Light", ColorScheme::Light),
+        (ThemeMode::Dark, "theme-dark", "☾ Dark", ColorScheme::Dark),
+    ] {
+        theme_pills = theme_pills.child(pill_button(key, label, cfg.theme == mode, theme, move |this, tx| {
+            this.set_theme_mode(mode);
+            tx.set_color_scheme(scheme);
+        }));
+    }
+
+    let mut density_pills = row().w_full().flex_wrap().gap(4.0);
+    for preset in DensityPreset::ALL {
+        let key = match preset {
+            DensityPreset::UltraCompact => "preset-ultra",
+            DensityPreset::Compact => "preset-compact",
+            DensityPreset::Comfortable => "preset-comfort",
+            DensityPreset::Spacious => "preset-spacious",
+        };
+        density_pills = density_pills.child(pill_button(
+            key,
+            preset.label(),
+            cfg.density == preset,
+            theme,
+            move |this, _| this.apply_density_preset(preset),
+        ));
+    }
+
+    let mut update_btns = row().center_y().gap(4.0);
+    if update_available {
+        update_btns = update_btns.child(pill_button(
+            "settings-download-update",
+            "Download ↗",
+            true,
+            theme,
+            |this, tx| this.open_available_update(tx),
+        ));
+    }
+    update_btns = update_btns.child(pill_button(
+        "settings-check-updates",
+        if update_is_checking { "Checking…" } else { "Check Now" },
+        false,
+        theme,
+        |this, _| this.start_update_check(true),
+    ));
+
+    let content = col()
+        .w_full()
+        .gap(10.0)
+        // Header
         .child(
-            div()
-                .flex()
-                .items_center()
+            row()
+                .w_full()
+                .center_y()
                 .justify_between()
                 .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text_primary)
-                        .child("Settings"),
+                    text("Settings")
+                        .font(TextStyle::new(13.0, 600.0))
+                        .color(theme.text_primary),
                 )
                 .child(
-                    div()
-                        .id("close-settings")
-                        .px_1p5()
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .text_size(px(11.0))
-                        .text_color(theme.text_secondary)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.bg_row_hover))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    row()
+                        .key("close-settings")
+                        .label("Close Settings")
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .hover_fill(theme.bg_row_hover)
+                        .cursor(Cursor::Pointer)
+                        .on_press(|this: &mut RustyMtpApp| {
                             this.appearance_open = false;
-                            cx.notify();
-                        }))
-                        .child("✕"),
+                        })
+                        .child(
+                            text("✕")
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(theme.text_secondary)
+                                .a11y_hidden(),
+                        ),
                 ),
         )
         // Theme
         .child(
-            div()
-                .flex()
-                .items_center()
+            row()
+                .w_full()
+                .center_y()
                 .justify_between()
                 .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(theme.text_primary)
-                        .child("Theme"),
+                    text("Theme")
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(theme.text_primary),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .children(
-                            [
-                                (ThemeMode::System, "theme-auto", "◐ Auto"),
-                                (ThemeMode::Light, "theme-light", "☀ Light"),
-                                (ThemeMode::Dark, "theme-dark", "☾ Dark"),
-                            ]
-                            .into_iter()
-                            .map(|(mode, id, label)| {
-                                pill_button(id, label, cfg.theme == mode, theme).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.set_theme_mode(mode, cx);
-                                    }),
-                                )
-                            }),
-                        ),
-                ),
+                .child(theme_pills),
         )
-        // Presets
+        // Display & Density
         .child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(theme.border)
-                .flex()
-                .flex_col()
-                .gap_1()
+            col()
+                .w_full()
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
+                .gap(4.0)
                 .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_secondary)
-                        .child("Display & Density"),
+                    text("Display & Density")
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(theme.text_secondary),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .children(DensityPreset::ALL.into_iter().map(|preset| {
-                            let id = match preset {
-                                DensityPreset::UltraCompact => "preset-ultra",
-                                DensityPreset::Compact => "preset-compact",
-                                DensityPreset::Comfortable => "preset-comfort",
-                                DensityPreset::Spacious => "preset-spacious",
-                            };
-                            pill_button(id, preset.label(), cfg.density == preset, theme).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.apply_density_preset(preset, cx);
-                                }),
-                            )
-                        })),
-                ),
+                .child(density_pills),
         )
-        // Font & Icon size steppers
         .child(render_stepper_row(
             "Font Size",
             &format!("{:.1} px", cfg.font_size),
             "font-dec",
             "font-inc",
             theme,
-            cx,
-            |this, cx| this.adjust_font_size(-0.5, cx),
-            |this, cx| this.adjust_font_size(0.5, cx),
+            |this, _| this.adjust_font_size(-0.5),
+            |this, _| this.adjust_font_size(0.5),
         ))
         .child(render_stepper_row(
             "List Icon Size",
@@ -426,9 +377,8 @@ pub fn render_settings_popover(
             "list-icon-dec",
             "list-icon-inc",
             theme,
-            cx,
-            |this, cx| this.adjust_list_icon_size(-1.0, cx),
-            |this, cx| this.adjust_list_icon_size(1.0, cx),
+            |this, _| this.adjust_list_icon_size(-1.0),
+            |this, _| this.adjust_list_icon_size(1.0),
         ))
         .child(render_stepper_row(
             "Grid Icon Size",
@@ -436,224 +386,191 @@ pub fn render_settings_popover(
             "grid-icon-dec",
             "grid-icon-inc",
             theme,
-            cx,
-            |this, cx| this.adjust_grid_icon_size(-8.0, cx),
-            |this, cx| this.adjust_grid_icon_size(8.0, cx),
+            |this, _| this.adjust_grid_icon_size(-8.0),
+            |this, _| this.adjust_grid_icon_size(8.0),
         ))
         .child(
-            div()
-                .flex()
+            row()
+                .w_full()
+                .center_y()
                 .justify_between()
-                .items_center()
                 .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(theme.text_muted)
-                        .child("Shortcuts: Cmd +/-/0"),
+                    text("Shortcuts: Cmd +/-/0")
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(theme.text_muted),
                 )
-                .child(
-                    pill_button("reset-scale", "Reset Scale", false, theme).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.reset_scale(cx);
-                        },
-                    )),
-                ),
+                .child(pill_button(
+                    "reset-scale",
+                    "Reset Scale",
+                    false,
+                    theme,
+                    |this, _| this.reset_scale(),
+                )),
         )
-        // List Options & Columns
+        // Columns & List Behavior
         .child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(theme.border)
-                .flex()
-                .flex_col()
-                .gap_1p5()
+            col()
+                .w_full()
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
+                .gap(6.0)
                 .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_secondary)
-                        .child("Columns & List Behavior"),
+                    text("Columns & List Behavior")
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(theme.text_secondary),
                 )
                 .child(
-                    div()
-                        .flex()
+                    row()
+                        .w_full()
                         .flex_wrap()
-                        .gap_1p5()
-                        .child(
-                            pill_button("col-size", "Size", cfg.columns.size, theme).on_click(
-                                cx.listener(|this, _, _, cx| this.toggle_col_size(cx)),
-                            ),
-                        )
-                        .child(
-                            pill_button("col-mod", "Modified", cfg.columns.modified, theme)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.toggle_col_modified(cx)),
-                                ),
-                        )
-                        .child(
-                            pill_button("col-kind", "Kind", cfg.columns.kind, theme).on_click(
-                                cx.listener(|this, _, _, cx| this.toggle_col_kind(cx)),
-                            ),
-                        )
-                        .child(
-                            pill_button("opt-folders-first", "Folders First", cfg.folders_first, theme)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.toggle_folders_first(cx)),
-                                ),
-                        )
-                        .child(
-                            pill_button("opt-mono", "Tabular Numbers", cfg.mono_numbers, theme)
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.toggle_mono_numbers(cx)),
-                                ),
-                        ),
+                        .gap(6.0)
+                        .child(pill_button(
+                            "col-size",
+                            "Size",
+                            cfg.columns.size,
+                            theme,
+                            |this, _| this.toggle_col_size(),
+                        ))
+                        .child(pill_button(
+                            "col-mod",
+                            "Modified",
+                            cfg.columns.modified,
+                            theme,
+                            |this, _| this.toggle_col_modified(),
+                        ))
+                        .child(pill_button(
+                            "col-kind",
+                            "Kind",
+                            cfg.columns.kind,
+                            theme,
+                            |this, _| this.toggle_col_kind(),
+                        ))
+                        .child(pill_button(
+                            "opt-folders-first",
+                            "Folders First",
+                            cfg.folders_first,
+                            theme,
+                            |this, _| this.toggle_folders_first(),
+                        ))
+                        .child(pill_button(
+                            "opt-mono",
+                            "Tabular Numbers",
+                            cfg.mono_numbers,
+                            theme,
+                            |this, _| this.toggle_mono_numbers(),
+                        )),
                 ),
         )
-        // Developer & Mock Device
+        // Developer
         .child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(theme.border)
-                .flex()
-                .flex_col()
-                .gap_1()
+            col()
+                .w_full()
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
+                .gap(4.0)
                 .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_secondary)
-                        .child("Developer"),
+                    text("Developer")
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(theme.text_secondary),
                 )
                 .child(render_checkbox_row(
                     "chk-show-mock",
                     "Show Mock Device option",
                     cfg.show_mock_device,
                     theme,
-                    cx,
-                    |this, cx| this.toggle_show_mock_device(cx),
+                    |this, _| this.toggle_show_mock_device(),
                 )),
         )
         // Updates
         .child(
-            div()
-                .pt_2()
-                .border_t_1()
-                .border_color(theme.border)
-                .flex()
-                .flex_col()
-                .gap_1p5()
+            col()
+                .w_full()
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
+                .gap(6.0)
                 .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_secondary)
-                        .child("Updates"),
+                    text("Updates")
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(theme.text_secondary),
                 )
                 .child(render_checkbox_row(
                     "chk-auto-updates",
                     "Check for updates on startup",
                     cfg.check_updates_on_startup,
                     theme,
-                    cx,
-                    |this, cx| this.toggle_check_updates_on_startup(cx),
+                    |this, _| this.toggle_check_updates_on_startup(),
                 ))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
+                    row()
+                        .w_full()
+                        .center_y()
                         .justify_between()
-                        .gap_2()
+                        .gap(8.0)
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_size(px(11.0))
-                                .text_color(update_color)
-                                .child(SharedString::from(update_text)),
+                            text(update_text)
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(update_color)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .when(update_available, |el| {
-                                    el.child(
-                                        pill_button("settings-download-update", "Download ↗", true, theme)
-                                            .on_click(cx.listener(|this, _, _, _| {
-                                                this.open_available_update();
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    pill_button(
-                                        "settings-check-updates",
-                                        if update_is_checking { "Checking…" } else { "Check Now" },
-                                        false,
-                                        theme,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.start_update_check(true);
-                                        cx.notify();
-                                    })),
-                                ),
-                        ),
+                        .child(update_btns),
                 ),
+        );
+
+    col()
+        .key("settings-popover")
+        .w(364.0)
+        .max_h(max_height)
+        .padding(12.0)
+        .radius(8.0)
+        .fill(theme.bg_popover)
+        .border(1.0, theme.border_focus)
+        .border_layout()
+        .shadow(8.0, 20.0, rune::Color::BLACK.alpha(0.35))
+        .on_background_press(|_: &mut RustyMtpApp| {})
+        .child(
+            col()
+                .w_full()
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(content),
         )
-        .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_stepper_row<DecFn, IncFn>(
+fn render_stepper_row(
     label: &str,
     value: &str,
-    dec_id: &'static str,
-    inc_id: &'static str,
+    dec_key: &'static str,
+    inc_key: &'static str,
     theme: &ThemeColors,
-    cx: &mut Context<RustyMtpApp>,
-    on_dec: DecFn,
-    on_inc: IncFn,
-) -> gpui::Div
-where
-    DecFn: Fn(&mut RustyMtpApp, &mut Context<RustyMtpApp>) + 'static,
-    IncFn: Fn(&mut RustyMtpApp, &mut Context<RustyMtpApp>) + 'static,
-{
-    div()
-        .flex()
-        .items_center()
+    on_dec: impl Fn(&mut RustyMtpApp, &mut Tx) + 'static,
+    on_inc: impl Fn(&mut RustyMtpApp, &mut Tx) + 'static,
+) -> El {
+    row()
+        .w_full()
+        .center_y()
         .justify_between()
         .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(theme.text_primary)
-                .child(label.to_owned()),
+            text(label.to_owned())
+                .font(TextStyle::new(11.5, 400.0))
+                .color(theme.text_primary),
         )
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_1p5()
+            row()
+                .center_y()
+                .gap(6.0)
+                .child(pill_button(dec_key, "−", false, theme, on_dec))
                 .child(
-                    pill_button(dec_id, "−", false, theme).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            on_dec(this, cx);
-                        },
-                    )),
+                    text(value.to_owned())
+                        .w(58.0)
+                        .align(Align::Center)
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(theme.text_secondary),
                 )
-                .child(
-                    div()
-                        .w(px(58.0))
-                        .text_center()
-                        .text_size(px(11.5))
-                        .text_color(theme.text_secondary)
-                        .child(value.to_owned()),
-                )
-                .child(
-                    pill_button(inc_id, "+", false, theme).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            on_inc(this, cx);
-                        },
-                    )),
-                ),
+                .child(pill_button(inc_key, "+", false, theme, on_inc)),
         )
 }

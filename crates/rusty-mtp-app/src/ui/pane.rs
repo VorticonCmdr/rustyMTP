@@ -1,12 +1,11 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use gpui::UniformListScrollHandle;
+use rune::TextEdit;
 use rusty_mtp::StorageInfo;
 
 use crate::config::AppConfig;
 use crate::fs_source::{FileEntry, SortKey, SortOrder, sort_and_filter_entries};
-use crate::ui::text_input::TextInputState;
 
 /// Which side of the explorer a pane represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -22,6 +21,17 @@ impl PaneSide {
             Self::Device => "Device",
         }
     }
+
+    pub const fn row_key_prefix(self) -> &'static str {
+        match self {
+            Self::Local => "lrow",
+            Self::Device => "drow",
+        }
+    }
+
+    pub fn row_key(self, id: &str) -> String {
+        format!("{}-{id}", self.row_key_prefix())
+    }
 }
 
 /// One breadcrumb segment on an MTP device.
@@ -32,17 +42,17 @@ pub struct DeviceCrumb {
 }
 
 /// Active inline prompt inside a pane (create folder, rename, or delete confirmation).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Default)]
 pub enum InlinePrompt {
     #[default]
     None,
     NewFolder {
-        input: TextInputState,
+        input: TextEdit,
     },
     Rename {
         target_id: String,
         target_handle: Option<u32>,
-        input: TextInputState,
+        input: TextEdit,
     },
     ConfirmDelete {
         targets: Vec<(String, Option<u32>, String)>,
@@ -73,16 +83,15 @@ pub struct FilePaneState {
     pub sort_order: SortOrder,
 
     pub filter_active: bool,
-    pub filter_input: TextInputState,
+    pub filter_input: TextEdit,
 
     pub path_edit_active: bool,
-    pub path_edit_input: TextInputState,
+    pub path_edit_input: TextEdit,
 
     pub inline_prompt: InlinePrompt,
     pub error: Option<String>,
     pub loading: bool,
     pub loading_progress: Option<(usize, usize)>,
-    pub scroll_handle: UniformListScrollHandle,
 }
 
 impl FilePaneState {
@@ -105,14 +114,13 @@ impl FilePaneState {
             sort_key: SortKey::Name,
             sort_order: SortOrder::Asc,
             filter_active: false,
-            filter_input: TextInputState::default(),
+            filter_input: TextEdit::default(),
             path_edit_active: false,
-            path_edit_input: TextInputState::default(),
+            path_edit_input: TextEdit::default(),
             inline_prompt: InlinePrompt::None,
             error: None,
             loading: false,
             loading_progress: None,
-            scroll_handle: UniformListScrollHandle::new(),
         }
     }
 
@@ -205,6 +213,19 @@ impl FilePaneState {
         self.anchor_index = Some(index);
     }
 
+    pub fn select_by_id(&mut self, id: &str, shift: bool, cmd_or_ctrl: bool) {
+        let Some(index) = self.visible_entries.iter().position(|e| e.id == id) else {
+            return;
+        };
+        if shift {
+            self.select_range(index);
+        } else if cmd_or_ctrl {
+            self.toggle_select(index);
+        } else {
+            self.select_single(index);
+        }
+    }
+
     pub fn toggle_select(&mut self, index: usize) {
         let Some(entry) = self.visible_entries.get(index) else {
             return;
@@ -249,9 +270,10 @@ impl FilePaneState {
         self.selected_ids.clear();
     }
 
-    pub fn move_cursor(&mut self, delta: isize, extend: bool) {
+    /// Move selection cursor by `delta` and return the newly selected element's Rune row key.
+    pub fn move_cursor(&mut self, delta: isize, extend: bool) -> Option<String> {
         if self.visible_entries.is_empty() {
-            return;
+            return None;
         }
         let len = self.visible_entries.len() as isize;
         let current = self.cursor_index.map(|i| i as isize).unwrap_or(-1);
@@ -266,8 +288,9 @@ impl FilePaneState {
         } else {
             self.select_single(next);
         }
-        self.scroll_handle
-            .scroll_to_item(next, gpui::ScrollStrategy::Nearest);
+        self.visible_entries
+            .get(next)
+            .map(|entry| self.side.row_key(&entry.id))
     }
 
     pub fn selected_entries(&self) -> Vec<&FileEntry> {

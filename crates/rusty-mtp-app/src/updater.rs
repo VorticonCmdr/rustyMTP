@@ -1,5 +1,5 @@
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 use serde::Deserialize;
@@ -78,14 +78,20 @@ pub fn parse_release_response(body: &str, current_version: &str) -> UpdateStatus
     }
 }
 
-/// Spawn a background thread checking GitHub Releases without blocking the UI thread.
-pub fn check_latest_release_async() -> mpsc::Receiver<UpdateStatus> {
+/// Spawn a background thread checking GitHub Releases without blocking the UI thread,
+/// optionally invoking `on_done` once the result is queued so the UI wakes immediately.
+pub fn check_latest_release_with_wake(
+    on_done: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> mpsc::Receiver<UpdateStatus> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("rustymtp-updater".into())
         .spawn(move || {
             let status = run_release_query();
             let _ = tx.send(status);
+            if let Some(wake) = on_done {
+                wake();
+            }
         })
         .ok();
     rx
