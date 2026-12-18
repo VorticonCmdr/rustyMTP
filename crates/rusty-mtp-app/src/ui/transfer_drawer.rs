@@ -103,18 +103,15 @@ pub fn render_transfer_drawer(app: &RustyMtpApp, theme: &ThemeColors) -> El {
                         .a11y_hidden(),
                 ),
         )
-        .child(
-            row()
+        .child({
+            let mut btn = row()
                 .key("retry-failed-transfers")
                 .label("Retry Failed")
-                .focusable(true)
+                .focusable(has_failed)
                 .px(8.0)
                 .py(1.5)
                 .radius(4.0)
                 .fill(theme.bg_badge)
-                .hover_fill(theme.bg_row_hover)
-                .cursor(Cursor::Pointer)
-                .on_press(|this: &mut RustyMtpApp| this.retry_failed_transfers())
                 .child(
                     text("Retry Failed")
                         .font(TextStyle::new(11.0, 400.0))
@@ -125,20 +122,24 @@ pub fn render_transfer_drawer(app: &RustyMtpApp, theme: &ThemeColors) -> El {
                         })
                         .nowrap()
                         .a11y_hidden(),
-                ),
-        )
-        .child(
-            row()
+                );
+            if has_failed {
+                btn = btn
+                    .hover_fill(theme.bg_row_hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(|this: &mut RustyMtpApp| this.retry_failed_transfers());
+            }
+            btn
+        })
+        .child({
+            let mut btn = row()
                 .key("clear-finished-transfers")
                 .label("Clear Done")
-                .focusable(true)
+                .focusable(has_finished)
                 .px(8.0)
                 .py(1.5)
                 .radius(4.0)
                 .fill(theme.bg_badge)
-                .hover_fill(theme.bg_row_hover)
-                .cursor(Cursor::Pointer)
-                .on_press(|this: &mut RustyMtpApp| this.clear_finished_transfers())
                 .child(
                     text("Clear Done")
                         .font(TextStyle::new(11.0, 400.0))
@@ -149,8 +150,15 @@ pub fn render_transfer_drawer(app: &RustyMtpApp, theme: &ThemeColors) -> El {
                         })
                         .nowrap()
                         .a11y_hidden(),
-                ),
-        )
+                );
+            if has_finished {
+                btn = btn
+                    .hover_fill(theme.bg_row_hover)
+                    .cursor(Cursor::Pointer)
+                    .on_press(|this: &mut RustyMtpApp| this.clear_finished_transfers());
+            }
+            btn
+        })
         .child(
             row()
                 .key("hide-transfer-drawer")

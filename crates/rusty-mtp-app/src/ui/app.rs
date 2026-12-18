@@ -41,13 +41,13 @@ pub enum ResizeCol {
     Kind,
 }
 
-fn compute_grid_columns(cfg: &AppConfig, window_width: f32) -> usize {
+fn compute_grid_columns(cfg: &AppConfig, window_width: f32, pane_fraction: f32) -> usize {
     let mut avail = window_width - 24.0;
     if cfg.show_sidebar {
         avail -= 164.0;
     }
     if cfg.pane_layout == PaneLayout::Dual {
-        avail *= cfg.split_ratio.clamp(0.25, 0.75);
+        avail *= pane_fraction.clamp(0.2, 1.0);
     }
     let tile_min_w = (cfg.grid_icon_size + 52.0).max(88.0);
     ((avail / tile_min_w).floor() as usize).clamp(2, 10)
@@ -70,7 +70,7 @@ fn trigger_batch_notification(_summary: String) {}
 
 fn with_shortcut(item: MenuItem<RustyMtpApp>, accel: &str) -> MenuItem<RustyMtpApp> {
     match accel.parse::<Shortcut>() {
-        Ok(shortcut) => item.key_equivalent(shortcut),
+        Ok(shortcut) => item.key_equivalent(shortcut).keys_first(),
         Err(_) => item,
     }
 }
@@ -239,22 +239,19 @@ impl RustyMtpApp {
                 MenuItem::new("Settings…", |s: &mut Self, _: &mut Tx| {
                     s.appearance_open = !s.appearance_open;
                 })
-                .id("app-settings")
-                .menu("rustyMTP"),
+                .id("app-settings"),
                 "mod+,",
             ),
             MenuItem::new("Check for Updates…", |s: &mut Self, _: &mut Tx| {
                 s.appearance_open = true;
                 s.start_update_check(true);
             })
-            .id("app-check-updates")
-            .menu("rustyMTP"),
+            .id("app-check-updates"),
             with_shortcut(
                 MenuItem::new("Cycle Theme (Auto/Dark/Light)", |s: &mut Self, tx: &mut Tx| {
                     s.toggle_theme(Some(tx));
                 })
-                .id("app-cycle-theme")
-                .menu("rustyMTP"),
+                .id("app-cycle-theme"),
                 "mod+shift+t",
             ),
             with_shortcut(
@@ -267,6 +264,9 @@ impl RustyMtpApp {
             ),
             with_shortcut(
                 MenuItem::new("Rename", |s: &mut Self, tx: &mut Tx| {
+                    if tx.text_focused() {
+                        return;
+                    }
                     s.start_rename(s.active_pane, Some(tx));
                 })
                 .id("file-rename")
@@ -274,7 +274,10 @@ impl RustyMtpApp {
                 "f2",
             ),
             with_shortcut(
-                MenuItem::new("Delete", |s: &mut Self, _: &mut Tx| {
+                MenuItem::new("Delete", |s: &mut Self, tx: &mut Tx| {
+                    if tx.text_focused() {
+                        return;
+                    }
                     s.start_delete(s.active_pane);
                 })
                 .id("file-delete")
@@ -309,22 +312,6 @@ impl RustyMtpApp {
                 .id("file-refresh")
                 .menu("File"),
                 "mod+r",
-            ),
-            with_shortcut(
-                MenuItem::new("Close Window", |_: &mut Self, tx: &mut Tx| {
-                    tx.close_window();
-                })
-                .id("file-close")
-                .menu("File"),
-                "mod+w",
-            ),
-            with_shortcut(
-                MenuItem::new("Select All", |s: &mut Self, _: &mut Tx| {
-                    s.pane_mut(s.active_pane).select_all();
-                })
-                .id("edit-select-all")
-                .menu("Edit"),
-                "mod+a",
             ),
             with_shortcut(
                 MenuItem::new("Filter Current Pane", |s: &mut Self, tx: &mut Tx| {
@@ -1790,14 +1777,37 @@ impl RustyMtpApp {
         tx.blur();
     }
 
+    pub fn pane_width_fraction(&self, side: PaneSide) -> f32 {
+        match self.config.pane_layout {
+            PaneLayout::LocalOnly | PaneLayout::DeviceOnly => 1.0,
+            PaneLayout::Dual => {
+                let left_ratio = self.config.split_ratio.clamp(0.2, 0.8);
+                let is_left = (side == PaneSide::Local && !self.config.swapped)
+                    || (side == PaneSide::Device && self.config.swapped);
+                if is_left {
+                    left_ratio
+                } else {
+                    (1.0 - left_ratio).max(0.2)
+                }
+            }
+        }
+    }
+
     pub fn on_key(s: &mut Self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         let side = s.active_pane;
         let cmd = ev.mods.cmd;
         let shift = ev.mods.shift;
         let alt = ev.mods.alt;
 
-        if s.pane(side).has_active_text_input() && ev.key == Key::Escape {
-            s.cancel_active_text_inputs(side, tx);
+        if ev.key == Key::Escape
+            && (s.local_pane.has_active_text_input() || s.device_pane.has_active_text_input())
+        {
+            if s.local_pane.has_active_text_input() {
+                s.cancel_active_text_inputs(PaneSide::Local, tx);
+            }
+            if s.device_pane.has_active_text_input() {
+                s.cancel_active_text_inputs(PaneSide::Device, tx);
+            }
             return true;
         }
 
@@ -1866,14 +1876,42 @@ impl RustyMtpApp {
                 s.go_up(side, tx);
                 true
             }
-            Key::Up => {
+            Key::Left if s.config.view_mode == ViewMode::Grid => {
                 if let Some(row_key) = s.pane_mut(side).move_cursor(-1, shift) {
                     tx.scroll_into_view(row_key);
                 }
                 true
             }
-            Key::Down => {
+            Key::Right if s.config.view_mode == ViewMode::Grid => {
                 if let Some(row_key) = s.pane_mut(side).move_cursor(1, shift) {
+                    tx.scroll_into_view(row_key);
+                }
+                true
+            }
+            Key::Up => {
+                let step = match s.config.view_mode {
+                    ViewMode::List => -1,
+                    ViewMode::Grid => -(compute_grid_columns(
+                        &s.config,
+                        s.config.window_width,
+                        s.pane_width_fraction(side),
+                    ) as isize),
+                };
+                if let Some(row_key) = s.pane_mut(side).move_cursor(step, shift) {
+                    tx.scroll_into_view(row_key);
+                }
+                true
+            }
+            Key::Down => {
+                let step = match s.config.view_mode {
+                    ViewMode::List => 1,
+                    ViewMode::Grid => compute_grid_columns(
+                        &s.config,
+                        s.config.window_width,
+                        s.pane_width_fraction(side),
+                    ) as isize,
+                };
+                if let Some(row_key) = s.pane_mut(side).move_cursor(step, shift) {
                     tx.scroll_into_view(row_key);
                 }
                 true
@@ -2155,12 +2193,21 @@ impl RustyMtpApp {
     pub fn view(s: &Self, cx: &mut Cx<Self>) -> El {
         let dark = cx.system_dark();
         let theme = ThemeColors::for_mode(s.config.theme, dark);
+        let chrome = cx.chrome_insets();
         let (vw, vh) = cx.window_size();
-        let grid_cols = compute_grid_columns(&s.config, vw);
+        let local_cols =
+            compute_grid_columns(&s.config, vw, s.pane_width_fraction(PaneSide::Local));
+        let device_cols =
+            compute_grid_columns(&s.config, vw, s.pane_width_fraction(PaneSide::Device));
+
+        let cols_for = |side: PaneSide| match side {
+            PaneSide::Local => local_cols,
+            PaneSide::Device => device_cols,
+        };
 
         let workspace = match s.config.pane_layout {
-            PaneLayout::LocalOnly => s.render_pane(PaneSide::Local, grid_cols, &theme),
-            PaneLayout::DeviceOnly => s.render_pane(PaneSide::Device, grid_cols, &theme),
+            PaneLayout::LocalOnly => s.render_pane(PaneSide::Local, local_cols, &theme),
+            PaneLayout::DeviceOnly => s.render_pane(PaneSide::Device, device_cols, &theme),
             PaneLayout::Dual => {
                 let (left_side, right_side) = if s.config.swapped {
                     (PaneSide::Device, PaneSide::Local)
@@ -2182,7 +2229,7 @@ impl RustyMtpApp {
                             .min_w(0.0)
                             .h_full()
                             .min_h(0.0)
-                            .child(s.render_pane(left_side, grid_cols, &theme)),
+                            .child(s.render_pane(left_side, cols_for(left_side), &theme)),
                     )
                     .child(
                         row()
@@ -2192,12 +2239,12 @@ impl RustyMtpApp {
                             .center()
                             .hover_fill(theme.bg_row_hover)
                             .cursor(Cursor::ResizeColumn)
-                            .on_drag(|this: &mut Self, drag, _| match drag.phase {
+                            .on_drag(move |this: &mut Self, drag, _| match drag.phase {
                                 Phase::Down => {
                                     this.split_drag_start_ratio = this.config.split_ratio;
                                 }
                                 Phase::Move | Phase::Up => {
-                                    let win_w = this.config.window_width.max(320.0);
+                                    let win_w = vw.max(320.0);
                                     let sidebar_w =
                                         if this.config.show_sidebar { 164.0 } else { 0.0 };
                                     let avail = (win_w - sidebar_w).max(320.0);
@@ -2221,7 +2268,7 @@ impl RustyMtpApp {
                             .min_w(0.0)
                             .h_full()
                             .min_h(0.0)
-                            .child(s.render_pane(right_side, grid_cols, &theme)),
+                            .child(s.render_pane(right_side, cols_for(right_side), &theme)),
                     )
             }
         };
@@ -2231,7 +2278,7 @@ impl RustyMtpApp {
             .w_full()
             .h_full()
             .fill(theme.bg_window)
-            .child(render_toolbar(s, &theme));
+            .child(render_toolbar(s, chrome, &theme));
 
         if let UpdateStatus::Available { latest, .. } = &s.update_status {
             if !s.update_banner_dismissed {
@@ -2327,7 +2374,8 @@ impl RustyMtpApp {
         root = root.child(s.render_status_bar(&theme));
 
         if s.appearance_open {
-            let max_h = (vh - 56.0).max(260.0);
+            let popover_top = chrome.height.max(38.0) + chrome.top + 4.0;
+            let max_h = (vh - popover_top - 16.0).max(260.0);
             root = root
                 .child(
                     el().key("settings-backdrop")
@@ -2338,7 +2386,7 @@ impl RustyMtpApp {
                 )
                 .child(
                     col()
-                        .pin(None, Some(40.0), Some(10.0), None)
+                        .pin(None, Some(popover_top), Some(10.0), None)
                         .child(render_settings_popover(s, max_h, &theme)),
                 );
         }
@@ -2512,27 +2560,36 @@ impl RustyMtpApp {
                                     .truncate(),
                             ),
                     )
-                    .child(nav_icon_btn(
-                        format!("{id_prefix}-back"),
-                        "←",
-                        pane.can_go_back(),
-                        theme,
-                        move |this, tx| this.go_back(side, tx),
-                    ))
-                    .child(nav_icon_btn(
-                        format!("{id_prefix}-fwd"),
-                        "→",
-                        pane.can_go_forward(),
-                        theme,
-                        move |this, tx| this.go_forward(side, tx),
-                    ))
-                    .child(nav_icon_btn(
-                        format!("{id_prefix}-up"),
-                        "↑",
-                        pane.can_go_up(),
-                        theme,
-                        move |this, tx| this.go_up(side, tx),
-                    )),
+                    .child(
+                        nav_icon_btn(
+                            format!("{id_prefix}-back"),
+                            "←",
+                            pane.can_go_back(),
+                            theme,
+                            move |this, tx| this.go_back(side, tx),
+                        )
+                        .help("Back (⌘[)"),
+                    )
+                    .child(
+                        nav_icon_btn(
+                            format!("{id_prefix}-fwd"),
+                            "→",
+                            pane.can_go_forward(),
+                            theme,
+                            move |this, tx| this.go_forward(side, tx),
+                        )
+                        .help("Forward (⌘])"),
+                    )
+                    .child(
+                        nav_icon_btn(
+                            format!("{id_prefix}-up"),
+                            "↑",
+                            pane.can_go_up(),
+                            theme,
+                            move |this, tx| this.go_up(side, tx),
+                        )
+                        .help("Enclosing folder (⌘↑)"),
+                    ),
             )
             .child(
                 row()
@@ -2549,53 +2606,71 @@ impl RustyMtpApp {
                             }
                         },
                     ))
-                    .child(small_action_btn(
-                        format!("{id_prefix}-filter"),
-                        "Filter",
-                        true,
-                        theme,
-                        move |this, tx| {
-                            let is_open = this.pane(side).filter_active;
-                            if is_open {
-                                this.pane_mut(side).filter_active = false;
-                            } else {
-                                this.open_filter(side, Some(tx));
-                            }
-                        },
-                    ))
-                    .child(small_action_btn(
-                        format!("{id_prefix}-mkdir"),
-                        "+ Folder",
-                        can_mutate,
-                        theme,
-                        move |this, tx| {
-                            if can_mutate {
-                                this.start_new_folder(side, Some(tx));
-                            }
-                        },
-                    ))
-                    .child(small_action_btn(
-                        format!("{id_prefix}-ren"),
-                        "Rename",
-                        has_one_selected && can_mutate,
-                        theme,
-                        move |this, tx| {
-                            if has_one_selected && can_mutate {
-                                this.start_rename(side, Some(tx));
-                            }
-                        },
-                    ))
-                    .child(small_action_btn(
-                        format!("{id_prefix}-del"),
-                        "Delete",
-                        has_any_selected && can_mutate,
-                        theme,
-                        move |this, _| {
-                            if has_any_selected && can_mutate {
-                                this.start_delete(side);
-                            }
-                        },
-                    )),
+                    .child(
+                        small_action_btn(
+                            format!("{id_prefix}-filter"),
+                            "Filter",
+                            true,
+                            theme,
+                            move |this, tx| {
+                                let is_open = this.pane(side).filter_active
+                                    || !this.pane(side).filter_input.text.is_empty();
+                                if is_open {
+                                    let cfg = this.config.clone();
+                                    let p = this.pane_mut(side);
+                                    p.filter_active = false;
+                                    p.filter_input.clear();
+                                    p.recompute_visible(&cfg);
+                                    tx.blur();
+                                } else {
+                                    this.open_filter(side, Some(tx));
+                                }
+                            },
+                        )
+                        .help("Filter items (⌘F)"),
+                    )
+                    .child(
+                        small_action_btn(
+                            format!("{id_prefix}-mkdir"),
+                            "+ Folder",
+                            can_mutate,
+                            theme,
+                            move |this, tx| {
+                                if can_mutate {
+                                    this.start_new_folder(side, Some(tx));
+                                }
+                            },
+                        )
+                        .help("New folder (⌘N)"),
+                    )
+                    .child(
+                        small_action_btn(
+                            format!("{id_prefix}-ren"),
+                            "Rename",
+                            has_one_selected && can_mutate,
+                            theme,
+                            move |this, tx| {
+                                if has_one_selected && can_mutate {
+                                    this.start_rename(side, Some(tx));
+                                }
+                            },
+                        )
+                        .help("Rename selected (F2)"),
+                    )
+                    .child(
+                        small_action_btn(
+                            format!("{id_prefix}-del"),
+                            "Delete",
+                            has_any_selected && can_mutate,
+                            theme,
+                            move |this, _| {
+                                if has_any_selected && can_mutate {
+                                    this.start_delete(side);
+                                }
+                            },
+                        )
+                        .help("Delete selected (⌘⌫)"),
+                    ),
             );
 
         let path_widget = if pane.path_edit_active && side == PaneSide::Local {
@@ -2634,23 +2709,26 @@ impl RustyMtpApp {
             .child(path_widget);
 
         if side == PaneSide::Local {
-            bottom_row = bottom_row.child(small_action_btn(
-                format!("{id_prefix}-edit-path"),
-                if pane.path_edit_active { "Done" } else { "✎" },
-                true,
-                theme,
-                |this, tx| {
-                    if this.local_pane.path_edit_active {
-                        this.submit_local_path_edit(tx);
-                    } else {
-                        let current = this.local_pane.local_path.to_string_lossy().into_owned();
-                        this.local_pane.path_edit_input = edit_with_text(current, true);
-                        this.local_pane.path_edit_active = true;
-                        this.local_pane.filter_active = false;
-                        tx.focus_when_shown(Self::input_key(PaneSide::Local, "path"), true);
-                    }
-                },
-            ));
+            bottom_row = bottom_row.child(
+                small_action_btn(
+                    format!("{id_prefix}-edit-path"),
+                    if pane.path_edit_active { "Done" } else { "✎" },
+                    true,
+                    theme,
+                    |this, tx| {
+                        if this.local_pane.path_edit_active {
+                            this.submit_local_path_edit(tx);
+                        } else {
+                            let current = this.local_pane.local_path.to_string_lossy().into_owned();
+                            this.local_pane.path_edit_input = edit_with_text(current, true);
+                            this.local_pane.path_edit_active = true;
+                            this.local_pane.filter_active = false;
+                            tx.focus_when_shown(Self::input_key(PaneSide::Local, "path"), true);
+                        }
+                    },
+                )
+                .help("Edit path (⌘L)"),
+            );
         }
 
         col()
@@ -3622,7 +3700,6 @@ impl RustyMtpApp {
             (PaneSide::Device, ViewMode::Grid) => "grid-rows-device",
         };
 
-        let dark = ThemeColors::is_dark(self.config.theme, false);
         let theme_copy = *theme;
         let scroll_content = match self.config.view_mode {
             ViewMode::List => {
@@ -3666,7 +3743,6 @@ impl RustyMtpApp {
                     )
             }
         };
-        let _ = dark;
 
         let mut body = col()
             .w_full()
@@ -3816,7 +3892,11 @@ impl RustyMtpApp {
             text(right)
                 .font(TextStyle::new(11.0, 400.0))
                 .color(theme.text_muted)
-                .nowrap(),
+                .truncate()
+                .shrink()
+                .min_w(0.0)
+                .max_w(440.0)
+                .align(Align::End),
         )
     }
 }
@@ -4080,7 +4160,13 @@ fn render_grid_row(
         let idx = start + col_idx;
         if let Some(entry) = pane.visible_entries.get(idx) {
             let selected = pane.selected_ids.contains(&entry.id);
-            let bg = if selected {
+            let is_folder_hover = app
+                .folder_drop_hover
+                .as_ref()
+                .is_some_and(|(s, id)| *s == side && id == &entry.id);
+            let bg = if is_folder_hover {
+                theme.accent.alpha(0.18)
+            } else if selected {
                 if pane_active {
                     theme.bg_row_selected
                 } else {
@@ -4118,7 +4204,9 @@ fn render_grid_row(
                 .fill(bg)
                 .border(
                     1.0,
-                    if selected {
+                    if is_folder_hover {
+                        theme.accent
+                    } else if selected {
                         theme.border_focus
                     } else {
                         theme.border
@@ -4157,6 +4245,76 @@ fn render_grid_row(
                         .truncate_middle()
                         .a11y_hidden(),
                 );
+            if entry.is_folder {
+                let folder_id_hover = entry.id.clone();
+                let folder_id_drop = entry.id.clone();
+                let folder_handle_drop = entry.handle;
+                tile = tile
+                    .accepts_payload(move |_: &RustyMtpApp, payload| {
+                        payload
+                            .downcast_ref::<PaneDragData>()
+                            .is_some_and(|p| p.source_side != side)
+                    })
+                    .on_payload_hover(move |this: &mut RustyMtpApp, hover, _| {
+                        if matches!(hover.phase(), rune::PayloadHoverPhase::Leave) {
+                            if this
+                                .folder_drop_hover
+                                .as_ref()
+                                .is_some_and(|(s, id)| *s == side && id == &folder_id_hover)
+                            {
+                                this.folder_drop_hover = None;
+                            }
+                        } else {
+                            this.folder_drop_hover = Some((side, folder_id_hover.clone()));
+                        }
+                    })
+                    .on_payload_drop_as(move |this: &mut RustyMtpApp, data: &PaneDragData, _, _| {
+                        this.pane_drop_hover = None;
+                        this.folder_drop_hover = None;
+                        if data.source_side != side {
+                            match side {
+                                PaneSide::Local => this.enqueue_transfers_with_options(
+                                    data.source_side,
+                                    data.items.clone(),
+                                    Some(PathBuf::from(&folder_id_drop)),
+                                    None,
+                                    this.config.conflict_policy,
+                                ),
+                                PaneSide::Device => this.enqueue_transfers_with_options(
+                                    data.source_side,
+                                    data.items.clone(),
+                                    None,
+                                    Some(folder_handle_drop),
+                                    this.config.conflict_policy,
+                                ),
+                            }
+                        }
+                    });
+
+                if side == PaneSide::Device {
+                    let folder_id_ext = entry.id.clone();
+                    tile = tile
+                        .on_drop_hover(move |this: &mut RustyMtpApp, over, _| {
+                            if over {
+                                this.folder_drop_hover =
+                                    Some((PaneSide::Device, folder_id_ext.clone()));
+                            } else if this
+                                .folder_drop_hover
+                                .as_ref()
+                                .is_some_and(|(s, id)| {
+                                    *s == PaneSide::Device && id == &folder_id_ext
+                                })
+                            {
+                                this.folder_drop_hover = None;
+                            }
+                        })
+                        .on_drop_files(move |this: &mut RustyMtpApp, files, _| {
+                            this.pane_drop_hover = None;
+                            this.folder_drop_hover = None;
+                            this.enqueue_external_uploads(files, Some(folder_handle_drop));
+                        });
+                }
+            }
             if !selected {
                 tile = tile.hover_fill(theme.bg_row_hover);
             }
@@ -4329,6 +4487,7 @@ mod tests {
             (1280.0, 780.0),
             Env::new(true, 1.0),
         );
+        rt.on_key = Some(RustyMtpApp::on_key);
         rt.frame(0.0);
 
         assert!(rt.find("top-toolbar").is_some());
@@ -4384,6 +4543,7 @@ mod tests {
             (1280.0, 780.0),
             Env::new(true, 1.0),
         );
+        rt.on_key = Some(RustyMtpApp::on_key);
         rt.frame(0.0);
 
         let (gx, gy) = rt.find("view-grid").expect("grid button");
@@ -4400,5 +4560,125 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.state.transfer_drawer_open);
         assert!(rt.find("transfer-drawer").is_some());
+    }
+
+    #[test]
+    fn native_menu_places_app_items_in_app_menu_without_duplicates() {
+        let items = RustyMtpApp::native_menu_items();
+        assert!(items.iter().all(|item| {
+            !matches!(item.location(), rune::MenuLocation::Named(name) if name == "rustyMTP")
+        }));
+        for app_id in ["app-settings", "app-check-updates", "app-cycle-theme"] {
+            let found = items
+                .iter()
+                .find(|item| item.item_id() == app_id)
+                .expect("app menu item should exist");
+            assert_eq!(found.location(), &rune::MenuLocation::App);
+        }
+        assert!(items.iter().all(|item| item.item_id() != "edit-select-all"));
+        assert!(items.iter().all(|item| item.item_id() != "file-close"));
+    }
+
+    #[test]
+    fn compute_grid_columns_uses_each_panes_width_fraction() {
+        let cfg = AppConfig::default();
+        let wide_cols = compute_grid_columns(&cfg, 1280.0, 0.75);
+        let narrow_cols = compute_grid_columns(&cfg, 1280.0, 0.25);
+        assert!(wide_cols > narrow_cols);
+    }
+
+    #[test]
+    fn filter_button_clears_and_escape_cancels_inactive_pane_input() {
+        let mut rt = Runtime::new(
+            test_app(),
+            RustyMtpApp::view,
+            (1280.0, 780.0),
+            Env::new(true, 1.0),
+        );
+        rt.on_key = Some(RustyMtpApp::on_key);
+        rt.frame(0.0);
+
+        // Open filter on Device pane and type a filter query
+        let (fx, fy) = rt.find("dev-filter").expect("device filter button");
+        rt.pointer_down(fx, fy);
+        rt.pointer_up(fx, fy);
+        rt.frame(0.0);
+        assert!(rt.state.device_pane.filter_active);
+
+        rt.state.device_pane.filter_input.text = "DCIM".into();
+        let cfg = rt.state.config.clone();
+        rt.state.device_pane.recompute_visible(&cfg);
+        assert_eq!(rt.state.device_pane.visible_entries.len(), 1);
+
+        // Clicking Filter again should close & clear filter and restore entries
+        rt.frame(0.0);
+        let (fx2, fy2) = rt.find("dev-filter").expect("device filter button");
+        rt.pointer_down(fx2, fy2);
+        rt.pointer_up(fx2, fy2);
+        rt.frame(0.0);
+        assert!(!rt.state.device_pane.filter_active);
+        assert!(rt.state.device_pane.filter_input.text.is_empty());
+        assert_eq!(rt.state.device_pane.visible_entries.len(), 7);
+
+        // Switch active_pane to Local while leaving an active input on Device, then press Escape
+        rt.state.device_pane.filter_active = true;
+        rt.state.device_pane.filter_input.text = "Pictures".into();
+        rt.state.active_pane = PaneSide::Local;
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: rune::Mods::default(),
+        });
+        rt.frame(0.0);
+        assert!(!rt.state.device_pane.filter_active);
+        assert!(rt.state.device_pane.filter_input.text.is_empty());
+    }
+
+    #[test]
+    fn grid_mode_arrow_keys_move_by_column_and_row_stride() {
+        let mut app = test_app();
+        app.config.view_mode = ViewMode::Grid;
+        app.config.window_width = 1280.0;
+        app.active_pane = PaneSide::Device;
+        app.device_pane.select_single(0);
+
+        let cols = compute_grid_columns(
+            &app.config,
+            app.config.window_width,
+            app.pane_width_fraction(PaneSide::Device),
+        );
+        assert!(cols >= 2);
+
+        let mut rt = Runtime::new(app, RustyMtpApp::view, (1280.0, 780.0), Env::new(true, 1.0));
+        rt.on_key = Some(RustyMtpApp::on_key);
+        rt.frame(0.0);
+
+        let no_mods = rune::Mods::default();
+        rt.key(KeyEvent {
+            key: Key::Right,
+            mods: no_mods,
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.device_pane.cursor_index, Some(1));
+
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: no_mods,
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.device_pane.cursor_index, Some(1 + cols));
+
+        rt.key(KeyEvent {
+            key: Key::Up,
+            mods: no_mods,
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.device_pane.cursor_index, Some(1));
+
+        rt.key(KeyEvent {
+            key: Key::Left,
+            mods: no_mods,
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.device_pane.cursor_index, Some(0));
     }
 }

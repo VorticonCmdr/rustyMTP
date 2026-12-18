@@ -7,7 +7,7 @@ mod ui;
 mod updater;
 mod worker;
 
-use rune::{App, AppSpec, ColorScheme};
+use rune::{App, AppSpec, ColorScheme, Titlebar};
 
 use crate::config::{AppConfig, ThemeMode};
 use crate::ui::app::RustyMtpApp;
@@ -35,7 +35,7 @@ fn main() {
     };
 
     let spec = AppSpec::<RustyMtpApp> {
-        min_size: Some((680.0, 440.0)),
+        min_size: Some((820.0, 480.0)),
         setup: Some(RustyMtpApp::setup),
         poll: Some(RustyMtpApp::poll),
         on_key: Some(RustyMtpApp::on_key),
@@ -50,6 +50,7 @@ fn main() {
 
     let mut app = App::new(spec)
         .args(rune_args)
+        .titlebar(Titlebar::new(38.0))
         .color_scheme(initial_scheme)
         .init(move || RustyMtpApp::new(start_mock, device_only))
         .on_placement(RustyMtpApp::on_placement)

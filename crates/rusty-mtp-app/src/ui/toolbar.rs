@@ -1,5 +1,5 @@
 use rune::{
-    Align, ColorScheme, Cursor, El, ScrollSpec, TextStyle, Tx, col, row, text,
+    Align, ChromeInsets, Color, ColorScheme, Cursor, El, ScrollSpec, TextStyle, Tx, col, row, text,
 };
 
 use crate::config::{DensityPreset, PaneLayout, ThemeMode, ViewMode};
@@ -11,6 +11,17 @@ pub fn pill_button(
     key: &'static str,
     label: &str,
     active: bool,
+    theme: &ThemeColors,
+    on_press: impl Fn(&mut RustyMtpApp, &mut Tx) + 'static,
+) -> El {
+    pill_button_with_tip(key, label, active, None, theme, on_press)
+}
+
+fn pill_button_with_tip(
+    key: &'static str,
+    label: &str,
+    active: bool,
+    tip: Option<&'static str>,
     theme: &ThemeColors,
     on_press: impl Fn(&mut RustyMtpApp, &mut Tx) + 'static,
 ) -> El {
@@ -26,7 +37,7 @@ pub fn pill_button(
         theme.bg_row_hover
     };
 
-    row()
+    let mut btn = row()
         .key(key)
         .label(label)
         .focusable(true)
@@ -41,6 +52,56 @@ pub fn pill_button(
         .child(
             text(label.to_owned())
                 .font(TextStyle::new(11.5, 400.0))
+                .color(fg)
+                .nowrap()
+                .a11y_hidden(),
+        );
+    if let Some(tip) = tip {
+        btn = btn.help(tip);
+    }
+    btn
+}
+
+fn segmented_button(
+    key: &'static str,
+    label: &str,
+    active: bool,
+    tip: &'static str,
+    theme: &ThemeColors,
+    on_press: impl Fn(&mut RustyMtpApp, &mut Tx) + 'static,
+) -> El {
+    let bg = if active {
+        theme.accent
+    } else {
+        Color::TRANSPARENT
+    };
+    let fg = if active {
+        theme.accent_text
+    } else {
+        theme.text_secondary
+    };
+    let hover_bg = if active {
+        theme.accent_hover
+    } else {
+        theme.bg_row_hover
+    };
+
+    row()
+        .key(key)
+        .label(label)
+        .focusable(true)
+        .px(7.0)
+        .py(2.0)
+        .radius(3.5)
+        .fill(bg)
+        .hover_fill(hover_bg)
+        .cursor(Cursor::Pointer)
+        .center_y()
+        .help(tip)
+        .on_press(on_press)
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(11.5, if active { 500.0 } else { 400.0 }))
                 .color(fg)
                 .nowrap()
                 .a11y_hidden(),
@@ -90,8 +151,8 @@ fn render_checkbox_row(
         )
 }
 
-/// Render the compact top toolbar (~36 pt).
-pub fn render_toolbar(app: &RustyMtpApp, theme: &ThemeColors) -> El {
+/// Render the compact unified top toolbar (~38 pt).
+pub fn render_toolbar(app: &RustyMtpApp, chrome: ChromeInsets, theme: &ThemeColors) -> El {
     let cfg = &app.config;
 
     let active_transfers = app
@@ -114,116 +175,153 @@ pub fn render_toolbar(app: &RustyMtpApp, theme: &ThemeColors) -> El {
         "⚙ Settings"
     };
 
+    let layout_segment = row()
+        .center_y()
+        .gap(2.0)
+        .padding(2.0)
+        .radius(5.0)
+        .fill(theme.bg_input)
+        .border(1.0, theme.border)
+        .border_layout()
+        .child(segmented_button(
+            "layout-dual",
+            "Dual",
+            cfg.pane_layout == PaneLayout::Dual,
+            "Dual pane view",
+            theme,
+            |this, _| this.set_pane_layout(PaneLayout::Dual),
+        ))
+        .child(segmented_button(
+            "layout-local",
+            "Mac",
+            cfg.pane_layout == PaneLayout::LocalOnly,
+            "Mac pane only",
+            theme,
+            |this, _| this.set_pane_layout(PaneLayout::LocalOnly),
+        ))
+        .child(segmented_button(
+            "layout-device",
+            "Device",
+            cfg.pane_layout == PaneLayout::DeviceOnly,
+            "Device pane only",
+            theme,
+            |this, _| this.set_pane_layout(PaneLayout::DeviceOnly),
+        ));
+
     let left_group = row()
         .center_y()
-        .gap(8.0)
-        .child(
-            text("rustyMTP")
-                .font(TextStyle::new(12.5, 600.0))
-                .color(theme.text_primary)
-                .mr(4.0)
-                .nowrap(),
-        )
-        .child(pill_button(
+        .gap(6.0)
+        .no_window_drag()
+        .child(pill_button_with_tip(
             "toggle-sidebar",
             "Places",
             cfg.show_sidebar,
+            Some("Toggle Places sidebar (⌘B)"),
             theme,
             |this, _| this.toggle_sidebar(),
         ))
-        .child(
-            row()
-                .center_y()
-                .gap(4.0)
-                .child(pill_button(
-                    "layout-dual",
-                    "Dual",
-                    cfg.pane_layout == PaneLayout::Dual,
-                    theme,
-                    |this, _| this.set_pane_layout(PaneLayout::Dual),
-                ))
-                .child(pill_button(
-                    "layout-local",
-                    "Mac",
-                    cfg.pane_layout == PaneLayout::LocalOnly,
-                    theme,
-                    |this, _| this.set_pane_layout(PaneLayout::LocalOnly),
-                ))
-                .child(pill_button(
-                    "layout-device",
-                    "Device",
-                    cfg.pane_layout == PaneLayout::DeviceOnly,
-                    theme,
-                    |this, _| this.set_pane_layout(PaneLayout::DeviceOnly),
-                )),
-        )
-        .child(pill_button(
+        .child(layout_segment)
+        .child(pill_button_with_tip(
             "swap-panes",
             "⇄ Swap",
             cfg.swapped,
+            Some("Swap left and right panes"),
             theme,
             |this, _| this.toggle_swap_panes(),
+        ));
+
+    let view_segment = row()
+        .center_y()
+        .gap(2.0)
+        .padding(2.0)
+        .radius(5.0)
+        .fill(theme.bg_input)
+        .border(1.0, theme.border)
+        .border_layout()
+        .child(segmented_button(
+            "view-list",
+            "List",
+            cfg.view_mode == ViewMode::List,
+            "List view",
+            theme,
+            |this, _| this.set_view_mode(ViewMode::List),
+        ))
+        .child(segmented_button(
+            "view-grid",
+            "Grid",
+            cfg.view_mode == ViewMode::Grid,
+            "Grid view",
+            theme,
+            |this, _| this.set_view_mode(ViewMode::Grid),
         ));
 
     let right_group = row()
         .center_y()
         .gap(6.0)
-        .child(pill_button(
-            "view-list",
-            "List",
-            cfg.view_mode == ViewMode::List,
-            theme,
-            |this, _| this.set_view_mode(ViewMode::List),
-        ))
-        .child(pill_button(
-            "view-grid",
-            "Grid",
-            cfg.view_mode == ViewMode::Grid,
-            theme,
-            |this, _| this.set_view_mode(ViewMode::Grid),
-        ))
-        .child(pill_button(
+        .no_window_drag()
+        .child(view_segment)
+        .child(pill_button_with_tip(
             "toggle-hidden",
             ".* Hidden",
             cfg.show_hidden,
+            Some("Toggle hidden files (⌘.)"),
             theme,
             |this, _| this.toggle_show_hidden(),
         ))
-        .child(pill_button(
+        .child(pill_button_with_tip(
             "refresh-all",
             "↻ Refresh",
             false,
+            Some("Refresh both panes (⌘R)"),
             theme,
             |this, _| this.refresh_both_panes(),
         ))
-        .child(pill_button(
+        .child(pill_button_with_tip(
             "toggle-transfers",
             &transfers_label,
             app.transfer_drawer_open || active_transfers > 0,
+            Some("Toggle Transfer Queue (⌘T)"),
             theme,
             |this, _| {
                 this.transfer_drawer_open = !this.transfer_drawer_open;
             },
         ))
-        .child(pill_button(
+        .child(pill_button_with_tip(
             "settings-popover-btn",
             settings_label,
             app.appearance_open || has_update,
+            Some("Settings & updates (⌘,)"),
             theme,
             |this, _| {
                 this.appearance_open = !this.appearance_open;
             },
         ));
 
+    let bar_h = chrome.height.max(38.0);
+    let left_pad = if chrome.leading > 0.0 {
+        chrome.leading + 12.0
+    } else {
+        10.0
+    };
+    let right_pad = if chrome.trailing > 0.0 {
+        chrome.trailing + 12.0
+    } else {
+        10.0
+    };
+
     row()
         .key("top-toolbar")
-        .h(36.0)
+        .h(bar_h + chrome.top)
+        .pt(chrome.top)
         .w_full()
         .center_y()
         .justify_between()
-        .px(10.0)
+        .gap(12.0)
+        .pl(left_pad)
+        .pr(right_pad)
         .fill(theme.bg_toolbar)
         .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .window_drag()
         .child(left_group)
         .child(right_group)
 }
