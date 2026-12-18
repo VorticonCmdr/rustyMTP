@@ -126,6 +126,7 @@ impl RustyMtpApp {
     pub const SCENES: &'static [(&'static str, fn(&mut Self))] = &[
         ("default", |_| {}),
         ("mock-device", Self::apply_mock_scene),
+        ("mock-device-light", Self::apply_mock_light_scene),
         ("mock-settings", Self::apply_mock_settings_scene),
     ];
 
@@ -377,6 +378,7 @@ impl RustyMtpApp {
 
     pub fn apply_mock_scene(s: &mut Self) {
         s.persist_config = false;
+        s.config.theme = ThemeMode::Dark;
         s.config.pane_layout = PaneLayout::Dual;
         s.config.show_sidebar = true;
         s.config.show_mock_device = true;
@@ -503,6 +505,18 @@ impl RustyMtpApp {
                 kind_label: "Folder".into(),
             },
             FileEntry {
+                id: "/Users/demo/Transfer/TripPhotos".into(),
+                handle: None,
+                name: "TripPhotos".into(),
+                is_folder: true,
+                is_hidden: false,
+                size: 0,
+                modified: Some(1_765_850_000),
+                modified_display: "2026-12-17 08:30".into(),
+                kind: FileKind::Folder,
+                kind_label: "Folder".into(),
+            },
+            FileEntry {
                 id: "/Users/demo/Transfer/notes.md".into(),
                 handle: None,
                 name: "notes.md".into(),
@@ -513,6 +527,30 @@ impl RustyMtpApp {
                 modified_display: "2026-12-18 09:10".into(),
                 kind: FileKind::Document,
                 kind_label: "Markdown".into(),
+            },
+            FileEntry {
+                id: "/Users/demo/Transfer/podcast_episode_12.mp3".into(),
+                handle: None,
+                name: "podcast_episode_12.mp3".into(),
+                is_folder: false,
+                is_hidden: false,
+                size: 48_240_000,
+                modified: Some(1_765_932_000),
+                modified_display: "2026-12-18 09:45".into(),
+                kind: FileKind::Audio,
+                kind_label: "MP3 Audio".into(),
+            },
+            FileEntry {
+                id: "/Users/demo/Transfer/presentation_slides.pdf".into(),
+                handle: None,
+                name: "presentation_slides.pdf".into(),
+                is_folder: false,
+                is_hidden: false,
+                size: 12_450_000,
+                modified: Some(1_765_935_000),
+                modified_display: "2026-12-18 10:15".into(),
+                kind: FileKind::Document,
+                kind_label: "PDF Document".into(),
             },
             FileEntry {
                 id: "/Users/demo/Transfer/trip_highlights_4k.mp4".into(),
@@ -530,6 +568,11 @@ impl RustyMtpApp {
         s.local_pane.recompute_visible(&s.config);
         s.local_pane.select_single(0);
         s.status_message = Some("Connected: Mock Pixel 9 Pro (MTP)".into());
+    }
+
+    pub fn apply_mock_light_scene(s: &mut Self) {
+        Self::apply_mock_scene(s);
+        s.config.theme = ThemeMode::Light;
     }
 
     pub fn apply_mock_settings_scene(s: &mut Self) {

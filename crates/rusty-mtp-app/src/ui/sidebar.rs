@@ -11,6 +11,36 @@ struct MacPlace {
     path: PathBuf,
 }
 
+fn demo_mac_places() -> Vec<MacPlace> {
+    let demo = PathBuf::from("/Users/demo");
+    vec![
+        MacPlace {
+            label: "Home",
+            path: demo.clone(),
+        },
+        MacPlace {
+            label: "Desktop",
+            path: demo.join("Desktop"),
+        },
+        MacPlace {
+            label: "Downloads",
+            path: demo.join("Downloads"),
+        },
+        MacPlace {
+            label: "Documents",
+            path: demo.join("Documents"),
+        },
+        MacPlace {
+            label: "Pictures",
+            path: demo.join("Pictures"),
+        },
+        MacPlace {
+            label: "Movies",
+            path: demo.join("Movies"),
+        },
+    ]
+}
+
 fn collect_mac_places() -> Vec<MacPlace> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
@@ -74,7 +104,11 @@ const DEVICE_SHORTCUTS: &[DeviceShortcut] = &[
 pub fn render_sidebar(app: &RustyMtpApp, theme: &ThemeColors) -> El {
     let show_mac_places = app.config.pane_layout != PaneLayout::DeviceOnly;
     let mac_places = if show_mac_places {
-        collect_mac_places()
+        if app.local_pane.local_path.starts_with("/Users/demo") {
+            demo_mac_places()
+        } else {
+            collect_mac_places()
+        }
     } else {
         Vec::new()
     };

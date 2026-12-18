@@ -1,18 +1,22 @@
 # rustyMTP
 
-A fast, pure-Rust + [GPUI](https://gpui.rs) (Taffy layout, Metal GPU rendering) alternative to [OpenMTP](https://github.com/ganeshrvel/openmtp), paired with a standalone, zero-C-dependency, WebUSB/WASM-compatible `rusty-mtp` protocol crate and a live browser edition.
+A fast, pure-Rust + [Rune](https://github.com/anomalyco/rune) (Taffy layout, Metal GPU rendering) alternative to [OpenMTP](https://github.com/ganeshrvel/openmtp), paired with a standalone, zero-C-dependency, WebUSB/WASM-compatible `rusty-mtp` protocol crate and a live browser edition.
 
 **Live WebUSB / WASM Demo:** [https://www.decompile.tools/rustyMTP/](https://www.decompile.tools/rustyMTP/) ([Instant Mock Demo](https://www.decompile.tools/rustyMTP/?mock=1))  
 *(Connect a real Android phone over WebUSB in Chrome/Edge/Brave/Opera, or try the built-in Mock Android device in any browser.)*
 
-![rustyMTP Mock Android Connection](docs/screenshot-mock.png)
+### Dark Mode
+![rustyMTP Mock Android Connection (Dark Mode)](docs/screenshot-mock-dark.png)
+
+### Light Mode
+![rustyMTP Mock Android Connection (Light Mode)](docs/screenshot-mock-light.png)
 
 ## Highlights
 
 ### Native macOS Desktop Explorer (`rusty-mtp-app`)
 - **Compact, Customizable Explorer:** Defaults to a crisp compact density (`12.5px` font, `14px` icons, `26px` rows) inside the unified **`⚙ Settings`** menu (`Cmd+,`), with live presets (`Ultra-Compact`, `Compact`, `Comfortable`, `Spacious`), independent font/icon sizing, vector folder icons, List & Grid views, and toggleable/resizable Finder-style columns (`Name`, `Size`, `Date Modified`, `Kind`).
 - **Unified Settings & Update Checker:** Configure `Auto` Light/Dark/System theme, opt-in **`Show Mock Device option`** (off by default, or launch with `--mock`), and automatic startup GitHub Releases update checking directly from **`⚙ Settings`** or **`Check for Updates…`**.
-- **Native macOS Craft:** Full macOS menu bar (`rustyMTP`, `File`, `Edit`, `View`, `Window`), standard shortcuts, right-click context menus on files/folders/empty pane space, and Finder `ExternalPaths` drag-and-drop directly onto Device folders.
+- **Native macOS Craft:** Full macOS menu bar (`rustyMTP`, `File`, `Edit`, `View`, `Window`), standard shortcuts, right-click context menus on files/folders/empty pane space, and Finder drag-and-drop directly onto Device folders.
 - **Places Sidebar & Ergonomic Navigation:** Collapsible `Places` sidebar (Mac shortcuts + Android `DCIM/Camera`, `Download`, `Pictures`, `Music`, `Documents`), full UTF-8 inline text editing (`Filter`, `Path Bar`, `New Folder`, `Rename` with `Cmd+A/C/X/V` & word jump/delete), middle-ellipsis truncation, and hover tooltips.
 - **Reliable Transfers & Sync:** Transfer queue with Pause/Resume, per-row Retry / Retry Failed, progress/speed/ETA tracking, completion notifications, and `Rename` / `Overwrite` / `Skip` / `Skip if Same Size` conflict policies.
 - **macOS Device Ergonomics:** Debounced USB hot-plug detection (`nusb::watch_devices()`), Android lock-screen detection (`Refresh Storages`), and a one-click **Stop `ptpcamerad` & Retry** recovery button when macOS claims the USB interface.
@@ -26,7 +30,7 @@ A fast, pure-Rust + [GPUI](https://gpui.rs) (Taffy layout, Metal GPU rendering) 
 ## Workspace Layout
 
 - `crates/rusty-mtp` — Standalone, `std::fs`-free, WASM-ready MTP protocol + `nusb` + `MockTransport` crate
-- `crates/rusty-mtp-app` — Pure-GPUI dual-pane desktop application (`rustymtp` binary)
+- `crates/rusty-mtp-app` — Native [Rune](https://github.com/anomalyco/rune) dual-pane desktop application (`rustymtp` binary)
 - `crates/rusty-mtp-web` — `wasm-bindgen` WebUSB + Mock browser bindings crate
 - `web/` — Zero-bundler static HTML/CSS/JS frontend for the WASM WebUSB explorer
 - `packaging/macos/` — `Info.plist`, app icon, and `.app` bundle builder script
@@ -56,6 +60,10 @@ cargo run -p rusty-mtp-app -- --mock
 
 # Mock mode in Device-Only view (hides local Mac panes/places):
 cargo run -p rusty-mtp-app -- --mock --device-only
+
+# Regenerate README mock screenshots (Dark & Light) via Rune headless snapshotting:
+cargo run -p rusty-mtp-app --features devtools -- --snap docs/screenshot-mock-dark.png --scene mock-device --size 1280x780 --scale 2 --chrome
+cargo run -p rusty-mtp-app --features devtools -- --snap docs/screenshot-mock-light.png --scene mock-device-light --size 1280x780 --scale 2 --chrome
 ```
 
 ### 2. Build & Install the macOS `.app` Bundle
@@ -94,7 +102,7 @@ cargo run -p rusty-mtp --example ls --features mock -- --mock
 | Shortcut | Action |
 | --- | --- |
 | `Tab` | Switch active pane |
-| `Up` / `Down` | Move selection (`Shift` extends selection) |
+| `Up` / `Down` / `Left` / `Right` | Move selection (`Left`/`Right` in Grid view; `Shift` extends selection) |
 | `Enter` | Open folder / reveal local file / download device file |
 | `Backspace` / `Cmd+Up` | Go to parent folder |
 | `Cmd+[` / `Cmd+]` | Back / Forward |
